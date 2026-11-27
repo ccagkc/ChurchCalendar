@@ -193,7 +193,6 @@
         };
         const getTodayStr = () => formatDate(new Date());
 
-        // 🟢 專家修復：完美回歸 Google Drive iframe 嵌入模式，解決 403 Forbidden 授權阻擋
         const parseExternalLink = (url, type = 'audio') => {
             if (!url || typeof url !== 'string' || url.trim() === '') return null;
             if (!url.includes('google.com')) return { type: 'raw', url };
@@ -308,6 +307,25 @@
                 }
             };
 
+            // 🟢 安全升級：統一的安全外部連結過濾器 (阻擋 javascript: XSS 與 Tabnabbing 釣魚)
+            const openSafeLink = (urlStr) => {
+                if (!urlStr) return;
+                const cleanUrl = String(urlStr).trim();
+                if (cleanUrl.startsWith('?date=')) {
+                    goToDate(cleanUrl.replace('?date=', ''));
+                    return;
+                }
+                let finalUrl = cleanUrl;
+                if (finalUrl.startsWith('www.') || finalUrl.startsWith('forms.gle/') || finalUrl.startsWith('docs.google.com/')) {
+                    finalUrl = `https://${finalUrl}`;
+                }
+                if (finalUrl.startsWith('https://')) {
+                    window.open(finalUrl, '_blank', 'noopener,noreferrer');
+                } else {
+                    alert('⚠️ 系統安全防護：已攔截非 HTTPS 安全加密的連結格式。');
+                }
+            };
+
             const toggleFontScale = () => {
                 const nextScale = (fontScale + 1) % 3;
                 setFontScale(nextScale); localStorage.setItem('kcc_font_scale', nextScale);
@@ -339,7 +357,8 @@
                     const profileRef = fbObj.dbModule.doc(fbObj.db, 'artifacts', fbObj.appId, 'public', 'data', 'userProfiles', user.uid);
                     const profileSnap = await fbObj.dbModule.getDoc(profileRef);
             
-                    if (profileSnap.exists() && profileSnap.data().notificationsEnabled === false) {
+                    // 🟢 確保是已通過邀請碼驗證的正式會友才更新推播 Token
+                    if (!profileSnap.exists() || profileSnap.data().notificationsEnabled === false) {
                         return;
                     }
             
@@ -364,8 +383,8 @@
             };
             
             const togglePushSubscription = async () => {
-                if (!fb || !fb.messagingModule || !fb.messaging || !currentUser) {
-                    alert('請先登入帳號以管理推播通知設定。'); return;
+                if (!fb || !fb.messagingModule || !fb.messaging || !currentUser || !userProfile) {
+                    alert('請先完成會友登入驗證以管理推播通知設定。'); return;
                 }
             
                 setSyncing(true);
@@ -472,6 +491,7 @@
                         const fbObj = { auth, db, appId, authModule, dbModule, messagingModule, messaging };
                         setFb(fbObj);
                 
+                        // 僅讀取公開的 settings/general (小組列表)，不含邀請碼
                         const settingsRef = dbModule.doc(db, 'artifacts', appId, 'public', 'data', 'settings', 'general');
                         unsubscribeSettings.current = dbModule.onSnapshot(settingsRef, (snap) => {
                             if (snap.exists()) setAppSettings(snap.data());
@@ -483,58 +503,67 @@
                             if (unsubscribeNotif.current) unsubscribeNotif.current(); 
                         
                             if (user) {
-                                setCurrentUser(user);
-                                
                                 const userReadStr = localStorage.getItem(`kcc_read_notifs_${user.uid}`);
                                 setReadNotifs(userReadStr ? JSON.parse(userReadStr) : []);
-                                
-                                const notifCol = dbModule.collection(db, 'artifacts', appId, 'public', 'data', 'notifications');
-                                const notifQuery = dbModule.query(notifCol, dbModule.orderBy('createdAt', 'desc'));
-                                unsubscribeNotif.current = dbModule.onSnapshot(notifQuery, (snapshot) => {
-                                    const list = [];
-                                    snapshot.forEach(doc => {
-                                        list.push({ id: doc.id, ...doc.data() });
-                                    });
-
-                                    list.sort((a, b) => {
-                                        const timeA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
-                                        const timeB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
-                                        return timeB - timeA;
-                                    });
-
-                                    setNotificationsList(list);
-                                }, (err) => {
-                                    console.warn("獲取歷史通知失敗:", err);
-                                });
                         
+                                // 🟢 安全升級：先確認 userProfiles 存在（代表已通過伺服器端邀請碼驗證），才賦予正式登入狀態與通告讀取權
                                 const profileRef = dbModule.doc(db, 'artifacts', appId, 'public', 'data', 'userProfiles', user.uid);
                                 unsubscribeProfile.current = dbModule.onSnapshot(profileRef, (snap) => {
                                     if (snap.exists()) {
+                                        setCurrentUser(user);
                                         const profile = snap.data();
                                         setUserProfile(profile);
                                         if (profile.notificationsEnabled) setPushSubscribed(true);
-                                    }
-                                });
-                        
-                                const progressRef = dbModule.doc(db, 'artifacts', appId, 'users', user.uid, 'data', 'progress');
-                                unsubscribeProgress.current = dbModule.onSnapshot(progressRef, (docSnap) => {
-                                    let cloudDates = docSnap.exists() ? (docSnap.data().completedDates || []) : [];
-                                    const userLocalKey = getLocalKey(user.uid);
-                                    const localSaved = localStorage.getItem(userLocalKey);
-                                    
-                                    if (localSaved) {
-                                        const localDates = JSON.parse(localSaved);
-                                        const mergedDates = [...new Set([...cloudDates, ...localDates])].sort();
-                                        if (mergedDates.length > cloudDates.length) {
-                                            dbModule.setDoc(progressRef, { completedDates: mergedDates }, { merge: true });
-                                            cloudDates = mergedDates;
+
+                                        // 啟動通告監聽 (避免重複掛載)
+                                        if (!unsubscribeNotif.current) {
+                                            const notifCol = dbModule.collection(db, 'artifacts', appId, 'public', 'data', 'notifications');
+                                            const notifQuery = dbModule.query(notifCol, dbModule.orderBy('createdAt', 'desc'));
+                                            unsubscribeNotif.current = dbModule.onSnapshot(notifQuery, (snapshot) => {
+                                                const list = [];
+                                                snapshot.forEach(doc => {
+                                                    list.push({ id: doc.id, ...doc.data() });
+                                                });
+                                                list.sort((a, b) => {
+                                                    const timeA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
+                                                    const timeB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
+                                                    return timeB - timeA;
+                                                });
+                                                setNotificationsList(list);
+                                            }, (err) => {
+                                                console.warn("獲取歷史通知失敗:", err);
+                                            });
                                         }
+
+                                        // 啟動個人進度同步 (避免重複掛載)
+                                        if (!unsubscribeProgress.current) {
+                                            const progressRef = dbModule.doc(db, 'artifacts', appId, 'users', user.uid, 'data', 'progress');
+                                            unsubscribeProgress.current = dbModule.onSnapshot(progressRef, (docSnap) => {
+                                                let cloudDates = docSnap.exists() ? (docSnap.data().completedDates || []) : [];
+                                                const userLocalKey = getLocalKey(user.uid);
+                                                const localSaved = localStorage.getItem(userLocalKey);
+                                                
+                                                if (localSaved) {
+                                                    const localDates = JSON.parse(localSaved);
+                                                    const mergedDates = [...new Set([...cloudDates, ...localDates])].sort();
+                                                    if (mergedDates.length > cloudDates.length) {
+                                                        dbModule.setDoc(progressRef, { completedDates: mergedDates }, { merge: true });
+                                                        cloudDates = mergedDates;
+                                                    }
+                                                }
+                                                setCompleted(cloudDates);
+                                                localStorage.setItem(userLocalKey, JSON.stringify(cloudDates));
+                                            });
+                                        }
+
+                                        autoSilentTokenRefresh(user, fbObj);
+                                    } else {
+                                        // 尚未完成邀請碼驗證的暫存 Auth 狀態，不開放正式會員功能
+                                        setCurrentUser(null);
+                                        setUserProfile(null);
+                                        setNotificationsList([]);
                                     }
-                                    setCompleted(cloudDates);
-                                    localStorage.setItem(userLocalKey, JSON.stringify(cloudDates));
                                 });
-                        
-                                autoSilentTokenRefresh(user, fbObj);
                         
                             } else {
                                 setCurrentUser(null);
@@ -642,7 +671,7 @@
                 const uid = currentUser ? currentUser.uid : null;
                 localStorage.setItem(getLocalKey(uid), JSON.stringify(next));
                 
-                if (currentUser && fb) {
+                if (currentUser && userProfile && fb) {
                     setSyncing(true);
                     try {
                         const progressRef = fb.dbModule.doc(fb.db, 'artifacts', fb.appId, 'users', currentUser.uid, 'data', 'progress');
@@ -673,32 +702,71 @@
                     try {
                         if (step === 1) {
                             try {
-                                await fb.authModule.signInWithEmailAndPassword(fb.auth, fakeEmail, FIXED_PASS);
-                                setShowAuthModal(false); 
-                            } catch (err) { setStep(2); }
+                                const signCred = await fb.authModule.signInWithEmailAndPassword(fb.auth, fakeEmail, FIXED_PASS);
+                                // 🟢 檢查是否曾經註冊中斷而缺少 userProfiles
+                                const profileRef = fb.dbModule.doc(fb.db, 'artifacts', fb.appId, 'public', 'data', 'userProfiles', signCred.user.uid);
+                                const profileSnap = await fb.dbModule.getDoc(profileRef);
+                                if (profileSnap.exists()) {
+                                    setShowAuthModal(false); 
+                                } else {
+                                    // 帳號存在但尚未通過邀請碼驗證，導向步驟 2 補齊驗證
+                                    setStep(2);
+                                }
+                            } catch (err) { 
+                                setStep(2); 
+                            }
                         } else if (step === 2) {
                             if (!selectedGroup) { setAuthError('請選擇你所屬的小組'); setProcessing(false); return; }
-                            
-                            if (!inputInviteCode.trim()) { 
-                                setAuthError('請輸入教會專屬邀請碼'); 
-                                setProcessing(false); 
-                                return; 
-                            }
-                            const currentSysCode = appSettings.inviteCode || 'KCC2026';
-                            if (inputInviteCode.trim().toUpperCase() !== currentSysCode.toUpperCase()) {
-                                setAuthError('❌ 邀請碼錯誤，請向小組長查詢'); 
-                                setProcessing(false); 
-                                return;
+                            if (!inputInviteCode.trim()) { setAuthError('請輸入教會專屬邀請碼'); setProcessing(false); return; }
+
+                            const cleanInviteCode = inputInviteCode.trim().toUpperCase();
+                            let targetUser = fb.auth.currentUser;
+                            let newlyCreatedAuth = false;
+
+                            // 若尚未有暫存登入，則建立新 Auth 帳號
+                            if (!targetUser || targetUser.email !== fakeEmail) {
+                                try {
+                                    const cred = await fb.authModule.createUserWithEmailAndPassword(fb.auth, fakeEmail, FIXED_PASS);
+                                    targetUser = cred.user;
+                                    newlyCreatedAuth = true;
+                                } catch (createErr) {
+                                    if (createErr.code === 'auth/email-already-in-use') {
+                                        const signCred = await fb.authModule.signInWithEmailAndPassword(fb.auth, fakeEmail, FIXED_PASS);
+                                        targetUser = signCred.user;
+                                    } else {
+                                        throw createErr;
+                                    }
+                                }
                             }
 
-                            const cred = await fb.authModule.createUserWithEmailAndPassword(fb.auth, fakeEmail, FIXED_PASS);
                             const guestSaved = localStorage.getItem(getLocalKey(null));
                             const initialProgress = guestSaved ? JSON.parse(guestSaved) : [];
-                            const profileRef = fb.dbModule.doc(fb.db, 'artifacts', fb.appId, 'public', 'data', 'userProfiles', cred.user.uid);
-                            await fb.dbModule.setDoc(profileRef, { username: username.trim(), group: selectedGroup, role: 'user', completedCount: initialProgress.length, createdAt: new Date().toISOString() });
+                            const profileRef = fb.dbModule.doc(fb.db, 'artifacts', fb.appId, 'public', 'data', 'userProfiles', targetUser.uid);
+
+                            try {
+                                // 🟢 安全升級：直接送交 Firestore 伺服器端 Security Rules 比對 settings/secret 的邀請碼
+                                await fb.dbModule.setDoc(profileRef, { 
+                                    username: username.trim(), 
+                                    group: selectedGroup, 
+                                    role: 'user', 
+                                    inviteCode: cleanInviteCode,
+                                    completedCount: initialProgress.length, 
+                                    createdAt: new Date().toISOString() 
+                                });
+                            } catch (ruleErr) {
+                                // 邀請碼錯誤遭 Firestore 伺服器拒絕時，自動清理剛建立的空殼 Auth 帳號，避免佔用代號
+                                if (newlyCreatedAuth && fb.authModule.deleteUser) {
+                                    try { await fb.authModule.deleteUser(targetUser); } catch (delErr) { await fb.authModule.signOut(fb.auth); }
+                                } else {
+                                    await fb.authModule.signOut(fb.auth);
+                                }
+                                setAuthError('❌ 邀請碼錯誤，請向小組長查詢正確密碼');
+                                setProcessing(false);
+                                return;
+                            }
                             
                             if (initialProgress.length > 0) {
-                                const progressRef = fb.dbModule.doc(fb.db, 'artifacts', fb.appId, 'users', cred.user.uid, 'data', 'progress');
+                                const progressRef = fb.dbModule.doc(fb.db, 'artifacts', fb.appId, 'users', targetUser.uid, 'data', 'progress');
                                 await fb.dbModule.setDoc(progressRef, { completedDates: initialProgress }, { merge: true });
                                 localStorage.removeItem(getLocalKey(null)); 
                             }
@@ -718,7 +786,7 @@
                                 <h2 className="text-2xl font-bold font-serif flex items-center"><i className="fa-solid fa-cloud-arrow-up mr-3"></i> {step === 1 ? '開啟進度同步' : '首次登記資料'}</h2>
                             </div>
                             <div className="p-6 md:p-8">
-                                {authError && <div className="bg-red-50 text-red-600 p-3 rounded-xl text-sm mb-4 border border-red-100">{authError}</div>}
+                                {authError && <div className="bg-red-50 text-red-600 p-3 rounded-xl text-sm mb-4 border border-red-100 font-bold">{authError}</div>}
                                 <form onSubmit={handleAction} className="space-y-4">
                                     {step === 1 ? (
                                         <div className="animate-fade-in">
@@ -731,7 +799,7 @@
                                                 <label className="block text-sm font-bold text-nature-800 mb-2">請選擇你所屬的小組</label>
                                                 <select value={selectedGroup} onChange={e=>setSelectedGroup(e.target.value)} className="w-full px-4 py-3.5 rounded-xl border border-gray-200 bg-gray-50 text-lg" required>
                                                     <option value="" disabled>-- 請選擇小組 --</option>
-                                                    {appSettings.groups.map(g => <option key={g} value={g}>{g}</option>)}
+                                                    {(appSettings.groups || []).map(g => <option key={g} value={g}>{g}</option>)}
                                                 </select>
                                             </div>
                                             <div>
@@ -740,17 +808,17 @@
                                                     type="text" 
                                                     value={inputInviteCode} 
                                                     onChange={e=>setInputInviteCode(e.target.value)} 
-                                                    placeholder="請輸入邀請碼 (例如 KCC2026)" 
-                                                    className="w-full px-4 py-3.5 rounded-xl border border-gray-200 bg-gray-50 text-lg uppercase" 
+                                                    placeholder="請向小組長查詢邀請碼" 
+                                                    className="w-full px-4 py-3.5 rounded-xl border border-gray-200 bg-gray-50 text-lg uppercase tracking-wider font-bold" 
                                                     required 
                                                 />
                                             </div>
                                         </div>
                                     )}
                                     <button type="submit" disabled={processing} className="w-full bg-nature-600 hover:bg-nature-700 text-white font-bold py-4 rounded-xl transition-all shadow-md active:scale-95 disabled:opacity-50 mt-4 text-lg">
-                                        {processing ? <i className="fa-solid fa-spinner fa-spin"></i> : (step === 1 ? '確認代號' : '完成驗證並註冊')}
+                                        {processing ? <i className="fa-solid fa-spinner fa-spin"></i> : (step === 1 ? '確認代號' : '完成伺服器驗證並註冊')}
                                     </button>
-                                    {step === 2 && <button type="button" onClick={() => setStep(1)} className="w-full py-2 text-gray-500 text-sm hover:text-gray-700 mt-2">返回修改代號</button>}
+                                    {step === 2 && <button type="button" onClick={() => { setStep(1); setAuthError(''); }} className="w-full py-2 text-gray-500 text-sm hover:text-gray-700 mt-2">返回修改代號</button>}
                                 </form>
                             </div>
                         </div>
@@ -880,12 +948,11 @@
                 const questionInfo = hasQuestion ? parseExternalLink(currentData['問題'], 'doc') : null;
                 const answerInfo = hasAnswer ? parseExternalLink(currentData['答案'], 'doc') : null;
 
-                const getValidUrl = (str) => {
+                const getValidHttpsUrl = (str) => {
                     if (!str) return null;
                     const s = String(str).trim();
-                    if (s.startsWith('http')) return s;
-                    if (s.startsWith('www.')) return `https://${s}`;
-                    if (s.includes('forms.gle') || s.includes('google.com')) return `https://${s}`;
+                    if (s.startsWith('https://')) return s;
+                    if (s.startsWith('www.') || s.includes('forms.gle') || s.includes('google.com')) return `https://${s.replace(/^http:\/\//, '')}`;
                     return null;
                 };
 
@@ -909,9 +976,9 @@
                         )}
 
                         {currentEvents.map((evt, idx) => {
-                            const regUrl = getValidUrl(evt['可報名']);
+                            const regUrl = getValidHttpsUrl(evt['可報名']);
                             const mediaLinkRaw = evt['Media Link'] || evt['Video Link'] || evt['video link'] || evt['Video link'];
-                            const mediaUrl = getValidUrl(mediaLinkRaw);
+                            const mediaUrl = getValidHttpsUrl(mediaLinkRaw);
                             const imageUrlRaw = evt['Image Link'] || evt['Image'] || evt['圖片'] || evt['image link'];
                             const imageUrl = getImageUrl(imageUrlRaw);
 
@@ -922,8 +989,8 @@
                                     {evt['活動詳情'] && <div className={`px-6 md:px-10 text-gray-700 leading-loose whitespace-pre-wrap ${currentFontClass} p-6`}>{evt['活動詳情']}</div>}
                                     {(regUrl || mediaUrl) && (
                                         <div className="p-6 md:p-8 flex flex-col md:flex-row gap-4 bg-blue-50/30 border-t border-blue-100">
-                                            {regUrl && <a href={regUrl} target="_blank" className="flex-1 flex items-center justify-center bg-blue-600 text-white font-bold py-4 px-6 rounded-2xl">前往報名</a>}
-                                            {mediaUrl && <a href={mediaUrl} target="_blank" className="flex-1 flex items-center justify-center bg-white border-2 border-blue-200 text-blue-700 font-bold py-4 px-6 rounded-2xl">開啟影音</a>}
+                                            {regUrl && <a href={regUrl} target="_blank" rel="noopener noreferrer" className="flex-1 flex items-center justify-center bg-blue-600 text-white font-bold py-4 px-6 rounded-2xl">前往報名</a>}
+                                            {mediaUrl && <a href={mediaUrl} target="_blank" rel="noopener noreferrer" className="flex-1 flex items-center justify-center bg-white border-2 border-blue-200 text-blue-700 font-bold py-4 px-6 rounded-2xl">開啟影音</a>}
                                         </div>
                                     )}
                                 </article>
@@ -961,7 +1028,7 @@
                                         <section>
                                             <div className="flex justify-between items-end mb-6">
                                                 <h4 className="text-nature-700 font-bold border-l-4 border-nature-500 pl-3">聖經經文</h4>
-                                                {currentData['經文'].includes('http') && <a href={currentData['經文']} target="_blank" className="text-xs text-nature-600 hover:underline font-bold"><i className="fa-solid fa-up-right-from-square mr-1"></i> 全螢幕閱讀</a>}
+                                                {currentData['經文'].startsWith('https://') && <a href={currentData['經文']} target="_blank" rel="noopener noreferrer" className="text-xs text-nature-600 hover:underline font-bold"><i className="fa-solid fa-up-right-from-square mr-1"></i> 全螢幕閱讀</a>}
                                             </div>
                                             <div className="rounded-2xl overflow-hidden bg-slate-50 border border-slate-200 min-h-[100px] shadow-inner">
                                                 {scriptInfo && scriptInfo.type === 'embed' ? (
@@ -1158,6 +1225,9 @@
                                 {sortedList.map((item) => {
                                     const dateStr = item.createdAt ? new Date(item.createdAt).toLocaleString('zh-HK', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '';
                                     const isRead = readNotifs.includes(item.id);
+                                    const hasRegUrl = !!item.regUrl;
+                                    const actualPageUrl = item.pageUrl || item.url;
+                                    const hasPageUrl = !!actualPageUrl;
                                     
                                     return (
                                         <article key={item.id} className="bg-white rounded-2xl p-6 shadow-sm border border-slate-200/80 hover:border-nature-300 transition relative overflow-hidden group">
@@ -1191,44 +1261,26 @@
                                                     )}
                                                 </div>
                                                 
-                                                <div className="flex flex-wrap gap-2">
-                                                    {(() => {
-                                                        const hasRegUrl = !!item.regUrl;
-                                                        const actualPageUrl = item.pageUrl || item.url;
-                                                        const hasPageUrl = !!actualPageUrl;
-
-                                                        const handleLinkClick = (urlStr) => {
-                                                            if (urlStr.startsWith('?date=')) {
-                                                                goToDate(urlStr.replace('?date=', ''));
-                                                            } else {
-                                                                window.open(urlStr, '_blank');
-                                                            }
-                                                        };
-
-                                                        if (!hasRegUrl && !hasPageUrl) return null;
-
-                                                        return (
-                                                            <>
-                                                                {hasPageUrl && (
-                                                                    <button 
-                                                                        onClick={() => handleLinkClick(actualPageUrl)}
-                                                                        className="text-xs bg-slate-50 text-slate-600 hover:bg-slate-100 border border-slate-200 font-bold px-4 py-2 rounded-xl transition flex items-center"
-                                                                    >
-                                                                        相關專頁 <i className="fa-solid fa-arrow-up-right-from-square ml-1.5 text-[10px]"></i>
-                                                                    </button>
-                                                                )}
-                                                                {hasRegUrl && (
-                                                                    <button 
-                                                                        onClick={() => handleLinkClick(item.regUrl)}
-                                                                        className="text-xs bg-nature-600 text-white hover:bg-nature-700 shadow-sm font-bold px-5 py-2 rounded-xl transition flex items-center"
-                                                                    >
-                                                                        <i className="fa-solid fa-file-signature mr-1.5"></i> 前往報名
-                                                                    </button>
-                                                                )}
-                                                            </>
-                                                        );
-                                                    })()}
-                                                </div>
+                                                {(hasRegUrl || hasPageUrl) && (
+                                                    <div className="flex flex-wrap gap-2">
+                                                        {hasPageUrl && (
+                                                            <button 
+                                                                onClick={() => openSafeLink(actualPageUrl)}
+                                                                className="text-xs bg-slate-50 text-slate-600 hover:bg-slate-100 border border-slate-200 font-bold px-4 py-2 rounded-xl transition flex items-center"
+                                                            >
+                                                                相關專頁 <i className="fa-solid fa-arrow-up-right-from-square ml-1.5 text-[10px]"></i>
+                                                            </button>
+                                                        )}
+                                                        {hasRegUrl && (
+                                                            <button 
+                                                                onClick={() => openSafeLink(item.regUrl)}
+                                                                className="text-xs bg-nature-600 text-white hover:bg-nature-700 shadow-sm font-bold px-5 py-2 rounded-xl transition flex items-center"
+                                                            >
+                                                                <i className="fa-solid fa-file-signature mr-1.5"></i> 前往報名
+                                                            </button>
+                                                        )}
+                                                    </div>
+                                                )}
                                             </div>
                                         </article>
                                     );
@@ -1255,8 +1307,8 @@
                             <div className="flex items-center gap-2">
                                 <button 
                                     onClick={() => {
-                                        if (!currentUser) {
-                                            alert('請先登入帳號以查閱全教會通告與訊息。');
+                                        if (!currentUser || !userProfile) {
+                                            alert('請先登入會友帳號以查閱全教會通告與訊息。');
                                             setShowAuthModal(true);
                                         } else {
                                             setView('notifications');
@@ -1266,17 +1318,17 @@
                                     title="訊息中心"
                                 >
                                     <i className="fa-solid fa-bell text-base md:text-lg"></i>
-                                    {currentUser && globalUnreadCount > 0 && (
+                                    {currentUser && userProfile && globalUnreadCount > 0 && (
                                         <span className="absolute -top-1 -right-1 bg-red-500 text-white text-[10px] font-bold w-5 h-5 rounded-full flex items-center justify-center border-2 border-white shadow-sm">
                                             {globalUnreadCount}
                                         </span>
                                     )}
                                 </button>                                           
                                                                 
-                                {fb && currentUser ? (
+                                {fb && currentUser && userProfile ? (
                                     <div className="group relative z-50">
                                         <button className="flex items-center gap-2 border px-3 py-1.5 rounded-full text-xs md:text-sm font-bold shadow-sm bg-emerald-50 text-emerald-800 border-emerald-300 relative z-50">
-                                            <i className="fa-solid fa-cloud-check"></i> <span>{currentUser.email.split('@')[0]}</span>
+                                            <i className="fa-solid fa-cloud-check"></i> <span>{userProfile.username || currentUser.email.split('@')[0]}</span>
                                         </button>
                                         <div className="absolute right-0 mt-2 w-48 bg-white rounded-xl shadow-xl border border-slate-200 opacity-0 invisible group-hover:opacity-100 group-hover:visible transition-all overflow-hidden z-50">
                                             <button 
@@ -1333,8 +1385,7 @@
     <script>
         if ('serviceWorker' in navigator) {
             window.addEventListener('load', () => {
-                // 🟢 專家修復：提昇 SW 版本號，強制清理舊快取，無縫套用最新防裁切架構
-                navigator.serviceWorker.register('./sw.js?v=261021_v1.4_AudioPlayerFixed')
+                navigator.serviceWorker.register('./sw.js?v=261127_v1.5_SecurityHardened')
                     .then(registration => {
                         console.log('✅ PWA 全能超級大腦 (SW) 啟動成功');
                         registration.update();
