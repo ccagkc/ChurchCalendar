@@ -1,6 +1,6 @@
 // ==========================================
 // 葵涌堂悅曆 · Service Worker (FCM & PWA)
-// 快取版本: v261021_v1.4_AudioPlayerFixed
+// 快取版本: v261127_v1.5_SecurityHardened
 // ==========================================
 
 const DEFAULT_SITE_URL = 'https://ccagkc.github.io/ChurchCalendar/';
@@ -106,7 +106,7 @@ messaging.onBackgroundMessage((payload) => {
 // 4. PWA 離線快取
 // ==========================================
 // 🟢 更新快取名稱，強制清除舊版快取並載入最新修復檔
-const CACHE_NAME = 'ccagkc-pwa-cache-v261021_v1.4_AudioPlayerFixed';
+const CACHE_NAME = 'ccagkc-pwa-cache-v261127_v1.5_SecurityHardened';
 const STATIC_ASSETS = [
     './',
     './index.html',
