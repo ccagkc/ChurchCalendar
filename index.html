@@ -14,7 +14,7 @@
     <meta property="og:title" content="葵涌堂悅曆">
     <meta property="og:description" content="同讀聖言行神所悅 · 聆聽聖靈活主新生。立即查看每日讀經進度與教會最新動態！">
     <meta property="og:image" content="https://images.unsplash.com/photo-1504052434569-70ad5836ab65?q=80&w=1200&auto=format&fit=crop"> 
-    <meta property="og:url" content="https://您的網站真實網址.com/">
+    <meta property="og:url" content="https://ccagkc.github.io/ChurchCalendar/">
 
     <link rel="manifest" href="manifest.json">
     <meta name="theme-color" content="#475569">
@@ -46,7 +46,8 @@
                     boxShadow: { 'soft': '0 10px 40px -10px rgba(0,0,0,0.05)' },
                     animation: {
                         'slide-up': 'slideUp 0.4s cubic-bezier(0.16, 1, 0.3, 1) forwards',
-                        'fade-in-down': 'fadeInDown 0.3s ease-out forwards'
+                        'fade-in-down': 'fadeInDown 0.3s ease-out forwards',
+                        'fade-in': 'fadeIn 0.25s ease-out forwards'
                     },
                     keyframes: {
                         slideUp: {
@@ -56,6 +57,10 @@
                         fadeInDown: {
                             '0%': { transform: 'translateY(-10px)', opacity: '0' },
                             '100%': { transform: 'translateY(0)', opacity: '1' },
+                        },
+                        fadeIn: {
+                            '0%': { opacity: '0', transform: 'scale(0.98)' },
+                            '100%': { opacity: '1', transform: 'scale(1)' },
                         }
                     }
                 }
@@ -72,7 +77,7 @@
     <div id="root" class="flex-grow flex flex-col"></div>
 
     <script type="text/babel">
-        const { useState, useEffect, useRef } = React;
+        const { useState, useEffect, useRef, useMemo } = React;
 
         const SITE_CONFIG = {
             SPREADSHEET_ID: '1_FfNhrUwgI3l0vOpDqWfooAVQUja-Sl-YQOna3nJyQo', 
@@ -89,6 +94,8 @@
             pseudoEmailDomain: "@kcc.bible.app",
             VAPID_KEY: "BL_D6wHmhWI-MDvEK0Ow3NkB8y51FjANqNNlDNsY1ZFDbgcB_Y_M8Fnffr4Zj9niuJjlIpXZ3Y8EM8JdI82e3QM"
         };
+
+        const FIXED_AUTH_PASS = "KccBible@2026_AutoPass";
         
         const CONTENT_TYPES = {
             bible: {
@@ -138,13 +145,30 @@
             if (parts.length !== 3) return null;
             return `${parts[0]}-${parts[1].padStart(2, '0')}-${parts[2].padStart(2, '0')}`;
         };
+
+        const parseCSV = (str) => {
+            const arr = [];
+            let quote = false;
+            for (let row = 0, col = 0, c = 0; c < str.length; c++) {
+                let cc = str[c], nc = str[c+1];
+                arr[row] = arr[row] || [];
+                arr[row][col] = arr[row][col] || "";
+                if (cc == '"' && quote && nc == '"') { arr[row][col] += cc; ++c; continue; }
+                if (cc == '"') { quote = !quote; continue; }
+                if (cc == ',' && !quote) { ++col; continue; }
+                if (cc == '\r' && nc == '\n' && !quote) { ++row; col = 0; ++c; continue; }
+                if (cc == '\n' && !quote) { ++row; col = 0; continue; }
+                if (cc == '\r' && !quote) { ++row; col = 0; continue; }
+                arr[row][col] += cc;
+            }
+            return arr;
+        };
         
         const fetchSheetAsObjects = async (sheetName) => {
             const url = `https://docs.google.com/spreadsheets/d/${SITE_CONFIG.SPREADSHEET_ID}/gviz/tq?tqx=out:csv&sheet=${encodeURIComponent(sheetName)}`;
             const resp = await fetch(url).catch(() => null);
             if (!resp || !resp.ok) return [];
             const contentType = resp.headers.get('content-type') || '';
-            // 防呆保護：若遭到異常回退為 HTML 頁面，直接略過解析以避免污染資料結構
             if (contentType.includes('text/html')) return [];
             const text = await resp.text();
             if (text.trim().startsWith('<!DOCTYPE') || text.trim().startsWith('<html')) return [];
@@ -165,7 +189,6 @@
             const dataByDate = {};
             const dateSet = new Set();
         
-            // 🟢 併發優化：3 張工作表同時並行請求，大幅縮短冷啟動等待時間
             const entries = Object.entries(CONTENT_TYPES);
             const results = await Promise.all(
                 entries.map(([, config]) => fetchSheetAsObjects(config.sheetName))
@@ -228,22 +251,382 @@
             return url;
         };
 
-        const parseCSV = (str) => {
-            const arr = [];
-            let quote = false;
-            for (let row = 0, col = 0, c = 0; c < str.length; c++) {
-                let cc = str[c], nc = str[c+1];
-                arr[row] = arr[row] || [];
-                arr[row][col] = arr[row][col] || "";
-                if (cc == '"' && quote && nc == '"') { arr[row][col] += cc; ++c; continue; }
-                if (cc == '"') { quote = !quote; continue; }
-                if (cc == ',' && !quote) { ++col; continue; }
-                if (cc == '\r' && nc == '\n' && !quote) { ++row; col = 0; ++c; continue; }
-                if (cc == '\n' && !quote) { ++row; col = 0; continue; }
-                if (cc == '\r' && !quote) { ++row; col = 0; continue; }
-                arr[row][col] += cc;
-            }
-            return arr;
+        // ============================================================================
+        // 🟢 v2.1 獨立頂層元件：防撞名與零資料污染雙軌驗證視窗 (AuthModal)
+        //    抽離於 App 之外，根除 React 重繪時輸入框失去焦點 (Lost Focus) 問題
+        // ============================================================================
+        const AuthModal = ({ show, onClose, fb, groups, isVerifyingIdentityRef, onConfirmVerifiedLogin }) => {
+            const [mode, setMode] = useState('login'); // 'login' (已有代號登入) | 'register' (首次登記新代號)
+            const [username, setUsername] = useState('');
+            const [selectedGroup, setSelectedGroup] = useState('');
+            const [inputInviteCode, setInputInviteCode] = useState('');
+            const [pendingConfirm, setPendingConfirm] = useState(null); // { user, profile } 待本人二次確認的資料
+            const [authError, setAuthError] = useState('');
+            const [processing, setProcessing] = useState(false);
+
+            useEffect(() => {
+                if (show) {
+                    setMode('login');
+                    setPendingConfirm(null);
+                    setAuthError('');
+                    setProcessing(false);
+                }
+            }, [show]);
+
+            if (!show) return null;
+
+            // 安全關閉視窗：若正處於「待二次確認身分」暫存狀態，強制登出以防背景殘留別人帳號
+            const handleSafeDismiss = async () => {
+                if (pendingConfirm && fb?.auth) {
+                    try { await fb.authModule.signOut(fb.auth); } catch (e) {}
+                }
+                isVerifyingIdentityRef.current = false;
+                setPendingConfirm(null);
+                setAuthError('');
+                onClose();
+            };
+
+            // 切換「已有代號登入 / 首次登記」分頁
+            const switchMode = async (nextMode) => {
+                if (pendingConfirm && fb?.auth) {
+                    try { await fb.authModule.signOut(fb.auth); } catch (e) {}
+                }
+                isVerifyingIdentityRef.current = false;
+                setPendingConfirm(null);
+                setAuthError('');
+                setMode(nextMode);
+            };
+
+            // 路徑 1：舊會友「已有代號登入」 -> 先上鎖隔離，讀取小組供本人二次確認
+            const handleLoginCheck = async (e) => {
+                e.preventDefault();
+                const cleanName = username.trim();
+                if (cleanName.length < 2) return setAuthError('代號請至少輸入兩個字元');
+                if (!fb) return;
+
+                setProcessing(true);
+                setAuthError('');
+                const fakeEmail = `${cleanName.toLowerCase()}${SITE_CONFIG.pseudoEmailDomain}`;
+
+                // 🔒 上鎖：阻止外層 onAuthStateChanged 自動合併訪客進度或載入通告
+                isVerifyingIdentityRef.current = true;
+
+                try {
+                    const signCred = await fb.authModule.signInWithEmailAndPassword(fb.auth, fakeEmail, FIXED_AUTH_PASS);
+                    const profileRef = fb.dbModule.doc(fb.db, 'artifacts', fb.appId, 'public', 'data', 'userProfiles', signCred.user.uid);
+                    const profileSnap = await fb.dbModule.getDoc(profileRef);
+
+                    if (profileSnap.exists()) {
+                        // 找到正式會友檔案，彈出「所屬小組 + 已讀天數」二次確認卡片
+                        setPendingConfirm({
+                            user: signCred.user,
+                            profile: profileSnap.data()
+                        });
+                    } else {
+                        // 屬於先前註冊中斷的殘留空殼帳號，無縫引導至「首次登記」補齊小組與邀請碼
+                        await fb.authModule.signOut(fb.auth);
+                        isVerifyingIdentityRef.current = false;
+                        setMode('register');
+                        setAuthError(`ℹ️ 代號「${cleanName}」尚未完成首次登記，請選擇小組並輸入邀請碼以完成啟用。`);
+                    }
+                } catch (err) {
+                    isVerifyingIdentityRef.current = false;
+                    if (err.code === 'auth/user-not-found' || err.code === 'auth/invalid-credential' || err.code === 'auth/wrong-password') {
+                        setAuthError(`🔍 找不到代號「${cleanName}」的登記紀錄。若您是首次使用，請點擊上方「首次登記新代號」！`);
+                    } else {
+                        console.error("登入檢查異常:", err);
+                        setAuthError(`連線異常 (${err.code || err.message})`);
+                    }
+                } finally {
+                    setProcessing(false);
+                }
+            };
+
+            // 確認為本人：解鎖閘門並啟動完整雲端同步
+            const handleConfirmIdentity = () => {
+                if (!pendingConfirm) return;
+                const { user } = pendingConfirm;
+                isVerifyingIdentityRef.current = false;
+                setPendingConfirm(null);
+                onConfirmVerifiedLogin(user);
+                onClose();
+            };
+
+            // 發現撞名（不是本人）：立即登出隔離，並引導改取專屬新代號
+            const handleRejectIdentity = async () => {
+                const collidedName = username.trim();
+                if (fb?.auth) {
+                    try { await fb.authModule.signOut(fb.auth); } catch (e) {}
+                }
+                isVerifyingIdentityRef.current = false;
+                setPendingConfirm(null);
+                setMode('register');
+                setUsername('');
+                setAuthError(`💡 原來「${collidedName}」是另一位組員！請在下方為自己設定一個專屬代號（例如：${collidedName}-chan 或 ${collidedName}02）。`);
+            };
+
+            // 路徑 2：新會友「首次登記新代號」 -> 直接由 Auth 唯一索引攔截重複代號 (0 Read 防撞名)
+            const handleRegisterSubmit = async (e) => {
+                e.preventDefault();
+                const cleanName = username.trim();
+                if (cleanName.length < 2) return setAuthError('代號請至少輸入兩個字元');
+                if (!selectedGroup) return setAuthError('請選擇你所屬的小組');
+                if (!inputInviteCode.trim()) return setAuthError('請輸入教會專屬邀請碼');
+                if (!fb) return;
+
+                setProcessing(true);
+                setAuthError('');
+                const cleanInviteCode = inputInviteCode.trim().toUpperCase();
+                const fakeEmail = `${cleanName.toLowerCase()}${SITE_CONFIG.pseudoEmailDomain}`;
+
+                // 🔒 註冊驗證期間暫時上鎖，待 userProfiles 通過邀請碼驗證寫入成功後才正式放行
+                isVerifyingIdentityRef.current = true;
+
+                try {
+                    let targetUser = null;
+                    let newlyCreatedAuth = false;
+
+                    try {
+                        // 直接向 Firebase Auth 申請建立新帳號
+                        const cred = await fb.authModule.createUserWithEmailAndPassword(fb.auth, fakeEmail, FIXED_AUTH_PASS);
+                        targetUser = cred.user;
+                        newlyCreatedAuth = true;
+                    } catch (createErr) {
+                        if (createErr.code === 'auth/email-already-in-use') {
+                            // 檢查是否為「沒有 userProfiles 的殘留空殼帳號」，抑或「已被正式會友使用的代號」
+                            try {
+                                const signCred = await fb.authModule.signInWithEmailAndPassword(fb.auth, fakeEmail, FIXED_AUTH_PASS);
+                                const checkRef = fb.dbModule.doc(fb.db, 'artifacts', fb.appId, 'public', 'data', 'userProfiles', signCred.user.uid);
+                                const checkSnap = await fb.dbModule.getDoc(checkRef);
+
+                                if (checkSnap.exists()) {
+                                    // 🛑 真正撞名！立即登出切斷連線，絕不觸碰舊會友資料
+                                    await fb.authModule.signOut(fb.auth);
+                                    isVerifyingIdentityRef.current = false;
+                                    setAuthError(`⚠️ 代號「${cleanName}」已有其他弟兄姊妹使用！請加上姓氏或數字（例如：${cleanName}-chan 或 ${cleanName}02）。`);
+                                    setProcessing(false);
+                                    return;
+                                }
+                                // 確認只是無主空殼帳號，允許繼續完成註冊
+                                targetUser = signCred.user;
+                            } catch (innerErr) {
+                                isVerifyingIdentityRef.current = false;
+                                setAuthError(`⚠️ 代號「${cleanName}」已被使用，請改用如 ${cleanName}-chan 或加上數字！`);
+                                setProcessing(false);
+                                return;
+                            }
+                        } else {
+                            throw createErr;
+                        }
+                    }
+
+                    const guestSaved = localStorage.getItem(getLocalKey(null));
+                    const initialProgress = guestSaved ? JSON.parse(guestSaved) : [];
+                    const profileRef = fb.dbModule.doc(fb.db, 'artifacts', fb.appId, 'public', 'data', 'userProfiles', targetUser.uid);
+
+                    try {
+                        // 送交 Firestore 伺服器端 Security Rules 比對私密邀請碼
+                        await fb.dbModule.setDoc(profileRef, { 
+                            username: cleanName, 
+                            group: selectedGroup, 
+                            role: 'user', 
+                            inviteCode: cleanInviteCode,
+                            completedCount: initialProgress.length, 
+                            createdAt: new Date().toISOString() 
+                        });
+                    } catch (ruleErr) {
+                        // 邀請碼錯誤遭拒時，自動清理剛建立的空殼 Auth 帳號，不佔用代號
+                        if (newlyCreatedAuth && fb.authModule.deleteUser) {
+                            try { await fb.authModule.deleteUser(targetUser); } catch (delErr) { await fb.authModule.signOut(fb.auth); }
+                        } else {
+                            await fb.authModule.signOut(fb.auth);
+                        }
+                        isVerifyingIdentityRef.current = false;
+                        setAuthError('❌ 邀請碼錯誤，請向小組長查詢正確密碼');
+                        setProcessing(false);
+                        return;
+                    }
+
+                    if (initialProgress.length > 0) {
+                        const progressRef = fb.dbModule.doc(fb.db, 'artifacts', fb.appId, 'users', targetUser.uid, 'data', 'progress');
+                        await fb.dbModule.setDoc(progressRef, { completedDates: initialProgress }, { merge: true });
+                        localStorage.removeItem(getLocalKey(null));
+                    }
+
+                    // 🔓 註冊與邀請碼驗證全部成功，解鎖並啟動正式雲端同步
+                    isVerifyingIdentityRef.current = false;
+                    onConfirmVerifiedLogin(targetUser);
+                    onClose();
+                } catch (error) {
+                    isVerifyingIdentityRef.current = false;
+                    console.error("註冊流程錯誤:", error);
+                    setAuthError(`連線異常 (${error.code || error.message})`);
+                } finally {
+                    setProcessing(false);
+                }
+            };
+
+            return (
+                <div className="fixed inset-0 bg-nature-900/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+                    <div className="bg-white rounded-[2rem] w-full max-w-md shadow-2xl overflow-hidden animate-fade-in">
+                        <div className="bg-nature-600 p-6 text-white relative">
+                            <button onClick={handleSafeDismiss} className="absolute top-4 right-4 w-8 h-8 flex items-center justify-center rounded-full hover:bg-nature-700 transition" title="關閉">
+                                <i className="fa-solid fa-xmark"></i>
+                            </button>
+                            <h2 className="text-2xl font-bold font-serif flex items-center">
+                                <i className="fa-solid fa-cloud-arrow-up mr-3"></i>
+                                {pendingConfirm ? '確認會友身分' : '會友雲端同步與通告'}
+                            </h2>
+                            <p className="text-nature-100 text-xs mt-1">跨裝置保存讀經進度 · 查閱教會最新動態</p>
+                        </div>
+
+                        <div className="p-6 md:p-8">
+                            {/* 頂部雙入口分流切換器（待確認畫面時隱藏） */}
+                            {!pendingConfirm && (
+                                <div className="grid grid-cols-2 bg-slate-100 p-1 rounded-2xl mb-6 border border-slate-200">
+                                    <button
+                                        type="button"
+                                        onClick={() => switchMode('login')}
+                                        className={`py-2.5 rounded-xl text-sm font-bold transition flex items-center justify-center gap-1.5 ${
+                                            mode === 'login'
+                                                ? 'bg-white text-nature-700 shadow-sm'
+                                                : 'text-slate-500 hover:text-slate-700'
+                                        }`}
+                                    >
+                                        <i className="fa-solid fa-right-to-bracket text-xs"></i> 已有代號登入
+                                    </button>
+                                    <button
+                                        type="button"
+                                        onClick={() => switchMode('register')}
+                                        className={`py-2.5 rounded-xl text-sm font-bold transition flex items-center justify-center gap-1.5 ${
+                                            mode === 'register'
+                                                ? 'bg-white text-nature-700 shadow-sm'
+                                                : 'text-slate-500 hover:text-slate-700'
+                                        }`}
+                                    >
+                                        <i className="fa-solid fa-user-plus text-xs"></i> 首次登記新代號
+                                    </button>
+                                </div>
+                            )}
+
+                            {authError && (
+                                <div className="bg-red-50 text-red-600 p-3.5 rounded-xl text-sm mb-5 border border-red-100 font-bold leading-relaxed">
+                                    {authError}
+                                </div>
+                            )}
+
+                            {/* 狀態 A：舊會友登入之「所屬小組二次確認卡片」（防撞名核心防線） */}
+                            {pendingConfirm ? (
+                                <div className="space-y-5 animate-fade-in">
+                                    <div className="bg-nature-50 border-2 border-nature-200 rounded-2xl p-5 text-center space-y-2">
+                                        <div className="w-12 h-12 bg-nature-600 text-white rounded-full flex items-center justify-center mx-auto text-xl shadow-sm">
+                                            <i className="fa-solid fa-user-check"></i>
+                                        </div>
+                                        <p className="text-xs font-bold text-nature-600 tracking-widest uppercase pt-1">歡迎回來 · 請核對您的資料</p>
+                                        <div className="text-2xl font-bold text-slate-800">
+                                            {pendingConfirm.profile.username || username.trim()}
+                                        </div>
+                                        <div className="inline-flex items-center gap-2 bg-white px-4 py-1.5 rounded-full border border-nature-200 text-sm font-bold text-nature-800 shadow-sm">
+                                            <i className="fa-solid fa-users text-nature-500"></i>
+                                            <span>所屬小組：{pendingConfirm.profile.group || '未分類'}</span>
+                                        </div>
+                                        <p className="text-xs text-slate-500 pt-1">
+                                            目前已累計完成 <strong className="text-emerald-600">{pendingConfirm.profile.completedCount || 0}</strong> 天讀經進度
+                                        </p>
+                                    </div>
+
+                                    <div className="space-y-2.5">
+                                        <button
+                                            type="button"
+                                            onClick={handleConfirmIdentity}
+                                            className="w-full bg-nature-600 hover:bg-nature-700 text-white font-bold py-4 rounded-xl transition-all shadow-md active:scale-95 text-base flex items-center justify-center gap-2"
+                                        >
+                                            <i className="fa-solid fa-circle-check"></i> 是我本人，進入悅曆
+                                        </button>
+                                        <button
+                                            type="button"
+                                            onClick={handleRejectIdentity}
+                                            className="w-full bg-slate-100 hover:bg-slate-200 text-slate-600 font-bold py-3 rounded-xl transition text-sm"
+                                        >
+                                            不是我（撞名了，我要改設新代號）
+                                        </button>
+                                    </div>
+                                </div>
+                            ) : mode === 'login' ? (
+                                /* 狀態 B：已有代號登入表單 */
+                                <form onSubmit={handleLoginCheck} className="space-y-4 animate-fade-in">
+                                    <div>
+                                        <label className="block text-sm font-bold text-nature-800 mb-2">輸入您已登記的個人代號</label>
+                                        <input
+                                            type="text"
+                                            value={username}
+                                            onChange={e => setUsername(e.target.value.replace(/[^a-zA-Z0-9_-]/g, ''))}
+                                            placeholder="例如：peter-chan"
+                                            className="w-full px-4 py-3.5 rounded-xl border border-gray-200 bg-gray-50 text-lg focus:outline-none focus:border-nature-500"
+                                            required
+                                            autoFocus
+                                        />
+                                        <p className="text-xs text-slate-400 mt-1.5">僅限英文字母、數字、連字號 (-) 或底線 (_)</p>
+                                    </div>
+                                    <button
+                                        type="submit"
+                                        disabled={processing}
+                                        className="w-full bg-nature-600 hover:bg-nature-700 text-white font-bold py-4 rounded-xl transition-all shadow-md active:scale-95 disabled:opacity-50 mt-2 text-lg"
+                                    >
+                                        {processing ? <i className="fa-solid fa-spinner fa-spin"></i> : '下一步：核對小組身分'}
+                                    </button>
+                                </form>
+                            ) : (
+                                /* 狀態 C：首次登記新代號表單（即時防撞名） */
+                                <form onSubmit={handleRegisterSubmit} className="space-y-4 animate-fade-in">
+                                    <div>
+                                        <label className="block text-sm font-bold text-nature-800 mb-1.5">設定您的專屬英文代號</label>
+                                        <input
+                                            type="text"
+                                            value={username}
+                                            onChange={e => setUsername(e.target.value.replace(/[^a-zA-Z0-9_-]/g, ''))}
+                                            placeholder="建議加上姓氏，如：peter-chan"
+                                            className="w-full px-4 py-3.5 rounded-xl border border-gray-200 bg-gray-50 text-lg focus:outline-none focus:border-nature-500"
+                                            required
+                                        />
+                                        <p className="text-[11px] text-slate-400 mt-1">若與其他會友重名，系統會自動提醒您更換，確保紀錄獨立安全。</p>
+                                    </div>
+                                    <div>
+                                        <label className="block text-sm font-bold text-nature-800 mb-1.5">請選擇你所屬的小組</label>
+                                        <select
+                                            value={selectedGroup}
+                                            onChange={e => setSelectedGroup(e.target.value)}
+                                            className="w-full px-4 py-3.5 rounded-xl border border-gray-200 bg-gray-50 text-lg focus:outline-none focus:border-nature-500"
+                                            required
+                                        >
+                                            <option value="" disabled>-- 請選擇小組 --</option>
+                                            {(groups || []).map(g => <option key={g} value={g}>{g}</option>)}
+                                        </select>
+                                    </div>
+                                    <div>
+                                        <label className="block text-sm font-bold text-nature-800 mb-1.5">教會專屬邀請碼</label>
+                                        <input
+                                            type="text"
+                                            value={inputInviteCode}
+                                            onChange={e => setInputInviteCode(e.target.value)}
+                                            placeholder="請向小組長查詢邀請碼"
+                                            className="w-full px-4 py-3.5 rounded-xl border border-gray-200 bg-gray-50 text-lg uppercase tracking-wider font-bold focus:outline-none focus:border-nature-500"
+                                            required
+                                        />
+                                    </div>
+                                    <button
+                                        type="submit"
+                                        disabled={processing}
+                                        className="w-full bg-nature-600 hover:bg-nature-700 text-white font-bold py-4 rounded-xl transition-all shadow-md active:scale-95 disabled:opacity-50 mt-2 text-lg"
+                                    >
+                                        {processing ? <i className="fa-solid fa-spinner fa-spin"></i> : '驗證邀請碼並完成登記'}
+                                    </button>
+                                </form>
+                            )}
+                        </div>
+                    </div>
+                </div>
+            );
         };
 
         const App = () => {
@@ -281,22 +664,34 @@
             const [isOffline, setIsOffline] = useState(!navigator.onLine);
             const [fontScale, setFontScale] = useState(() => parseInt(localStorage.getItem('kcc_font_scale')) || 0);
             
-            let unsubscribeProgress = useRef(null);
-            let unsubscribeSettings = useRef(null);
-            let unsubscribeProfile = useRef(null);
-            let unsubscribeNotif = useRef(null);
-            let tokenCheckedForUid = useRef(null);
+            const unsubscribeProgress = useRef(null);
+            const unsubscribeSettings = useRef(null);
+            const unsubscribeProfile = useRef(null);
+            const unsubscribeNotif = useRef(null);
+            const tokenCheckedForUid = useRef(null);
+            const fbRef = useRef(null);
+            // 🟢 v2.1 防撞名驗證暫存鎖：當手動輸入代號尚未點選「是我本人」前，凍結背景自動同步
+            const isVerifyingIdentityRef = useRef(false);
 
-            const data = {};
-            const eventData = {};
-            const devotionData = {};
+            // 🟢 效能優化：以 useMemo 快取衍生結構，避免切換字體大小或顯示答案時重複拆解整年資料
+            const { data, eventData, devotionData } = useMemo(() => {
+                const d = {}, e = {}, dev = {};
+                Object.entries(dataByDate).forEach(([dateStr, contents]) => {
+                    if (contents.bible) d[dateStr] = contents.bible;
+                    if (contents.event) e[dateStr] = contents.event;
+                    if (contents.devotion) dev[dateStr] = contents.devotion;
+                });
+                return { data: d, eventData: e, devotionData: dev };
+            }, [dataByDate]);
+
             const validDates = allDates;
-            
-            Object.entries(dataByDate).forEach(([dateStr, contents]) => {
-                if (contents.bible) data[dateStr] = contents.bible;
-                if (contents.event) eventData[dateStr] = contents.event;
-                if (contents.devotion) devotionData[dateStr] = contents.devotion;
-            });
+
+            const cleanupUserListeners = () => {
+                if (unsubscribeProfile.current) { unsubscribeProfile.current(); unsubscribeProfile.current = null; }
+                if (unsubscribeProgress.current) { unsubscribeProgress.current(); unsubscribeProgress.current = null; }
+                if (unsubscribeNotif.current) { unsubscribeNotif.current(); unsubscribeNotif.current = null; }
+                tokenCheckedForUid.current = null;
+            };
 
             const goToCalendar = () => {
                 setView('calendar'); setShowAnswer(false); setDevotionModalOpen(false);
@@ -318,7 +713,7 @@
                 }
             };
 
-            // 🟢 安全升級：統一的安全外部連結過濾器 (阻擋 javascript: XSS 與 Tabnabbing 釣魚)
+            // 🟢 統一安全外部連結過濾器 (阻擋 javascript: XSS 與 Tabnabbing 釣魚)
             const openSafeLink = (urlStr) => {
                 if (!urlStr) return;
                 const cleanUrl = String(urlStr).trim();
@@ -356,7 +751,7 @@
                 localStorage.setItem(`kcc_read_notifs_${uid}`, JSON.stringify(updated));
             };
 
-            // 🟢 省流優化：直接複用已載入的 profileData（省去重複 getDoc 讀取），且僅在 Token 真正變更時才寫入 Firestore（0 Write 冷啟動）
+            // 🟢 雙重斷路器省流優化：複用 profileData + Diff-Before-Write (0 Write 冷啟動)
             const autoSilentTokenRefresh = async (user, fbObj, existingProfile = null) => {
                 if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
                 if (!fbObj || !fbObj.messagingModule || !fbObj.messaging || !user) return;
@@ -375,7 +770,6 @@
                         existingData = profileSnap.data();
                     }
             
-                    // 🟢 確保是已通過邀請碼驗證的正式會友才更新推播 Token
                     if (!existingData || existingData.notificationsEnabled === false) {
                         return;
                     }
@@ -399,6 +793,98 @@
                 } catch (e) {
                     console.warn('⚠️ FCM 靜默更新跳過:', e);
                 }
+            };
+
+            // 🟢 統一會友雲端工作階段啟動器（支援現有已登入會友自動續期 & 手動確認本人後啟動）
+            const activateVerifiedSession = (user, fbObj) => {
+                if (!user || !fbObj) return;
+                cleanupUserListeners();
+
+                const { db, appId, dbModule } = fbObj;
+                const userReadStr = localStorage.getItem(`kcc_read_notifs_${user.uid}`);
+                setReadNotifs(userReadStr ? JSON.parse(userReadStr) : []);
+
+                const profileRef = dbModule.doc(db, 'artifacts', appId, 'public', 'data', 'userProfiles', user.uid);
+                unsubscribeProfile.current = dbModule.onSnapshot(profileRef, (snap) => {
+                    if (snap.exists()) {
+                        setCurrentUser(user);
+                        const profile = snap.data();
+                        setUserProfile(profile);
+                        setPushSubscribed(!!profile.notificationsEnabled);
+
+                        // 單一打包文件監聽 (每次開啟僅耗 1 Read)
+                        if (!unsubscribeNotif.current) {
+                            const bundleRef = dbModule.doc(db, 'artifacts', appId, 'public', 'data', 'settings', 'notifications_bundle');
+                            unsubscribeNotif.current = dbModule.onSnapshot(bundleRef, async (bundleSnap) => {
+                                if (bundleSnap.exists() && Array.isArray(bundleSnap.data().items)) {
+                                    const list = [...bundleSnap.data().items].sort((a, b) => {
+                                        const timeA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
+                                        const timeB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
+                                        return timeB - timeA;
+                                    });
+                                    setNotificationsList(list);
+                                } else {
+                                    try {
+                                        const notifCol = dbModule.collection(db, 'artifacts', appId, 'public', 'data', 'notifications');
+                                        const fallbackQ = dbModule.query(notifCol, dbModule.orderBy('createdAt', 'desc'), dbModule.limit(50));
+                                        const fallbackSnap = await dbModule.getDocs(fallbackQ);
+                                        const fallbackList = [];
+                                        fallbackSnap.forEach(d => fallbackList.push({ id: d.id, ...d.data() }));
+                                        fallbackList.sort((a, b) => {
+                                            const timeA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
+                                            const timeB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
+                                            return timeB - timeA;
+                                        });
+                                        setNotificationsList(fallbackList);
+                                    } catch (fbErr) {
+                                        console.warn("回退讀取通告跳過:", fbErr);
+                                    }
+                                }
+                            }, (err) => {
+                                console.warn("獲取通告快取包失敗:", err);
+                            });
+                        }
+
+                        // 個人讀經進度同步 (僅在確認本人後才合併本機進度，杜絕撞名污染)
+                        if (!unsubscribeProgress.current) {
+                            const progressRef = dbModule.doc(db, 'artifacts', appId, 'users', user.uid, 'data', 'progress');
+                            unsubscribeProgress.current = dbModule.onSnapshot(progressRef, (docSnap) => {
+                                let cloudDates = docSnap.exists() ? (docSnap.data().completedDates || []) : [];
+                                const userLocalKey = getLocalKey(user.uid);
+                                const localSaved = localStorage.getItem(userLocalKey);
+                                const guestSaved = localStorage.getItem(getLocalKey(null));
+
+                                let mergedSet = new Set(cloudDates);
+                                if (localSaved) {
+                                    JSON.parse(localSaved).forEach(d => mergedSet.add(d));
+                                }
+                                if (guestSaved) {
+                                    JSON.parse(guestSaved).forEach(d => mergedSet.add(d));
+                                    localStorage.removeItem(getLocalKey(null));
+                                }
+
+                                const mergedDates = Array.from(mergedSet).sort();
+                                if (mergedDates.length > cloudDates.length) {
+                                    dbModule.setDoc(progressRef, { completedDates: mergedDates }, { merge: true });
+                                    dbModule.setDoc(profileRef, { completedCount: mergedDates.length, lastActive: new Date().toISOString() }, { merge: true }).catch(() => {});
+                                    cloudDates = mergedDates;
+                                }
+                                setCompleted(cloudDates);
+                                localStorage.setItem(userLocalKey, JSON.stringify(cloudDates));
+                            });
+                        }
+
+                        // 工作階段單次鎖檢查推播憑證
+                        if (tokenCheckedForUid.current !== user.uid) {
+                            tokenCheckedForUid.current = user.uid;
+                            autoSilentTokenRefresh(user, fbObj, profile);
+                        }
+                    } else {
+                        setCurrentUser(null);
+                        setUserProfile(null);
+                        setNotificationsList([]);
+                    }
+                });
             };
             
             const togglePushSubscription = async () => {
@@ -508,101 +994,25 @@
                         }
                 
                         const fbObj = { auth, db, appId, authModule, dbModule, messagingModule, messaging };
+                        fbRef.current = fbObj;
                         setFb(fbObj);
                 
-                        // 僅讀取公開的 settings/general (小組列表)，不含邀請碼
                         const settingsRef = dbModule.doc(db, 'artifacts', appId, 'public', 'data', 'settings', 'general');
                         unsubscribeSettings.current = dbModule.onSnapshot(settingsRef, (snap) => {
                             if (snap.exists()) setAppSettings(snap.data());
                         });
 
                         unsubscribeAuth = authModule.onAuthStateChanged(auth, (user) => {
-                            if (unsubscribeProfile.current) { unsubscribeProfile.current(); unsubscribeProfile.current = null; }
-                            if (unsubscribeProgress.current) { unsubscribeProgress.current(); unsubscribeProgress.current = null; }
-                            if (unsubscribeNotif.current) { unsubscribeNotif.current(); unsubscribeNotif.current = null; }
-                            tokenCheckedForUid.current = null;
+                            // 🟢 若正處於 AuthModal 手動登入的「二次確認小組」暫存階段，先按兵不動，防止誤寫入或誤讀取
+                            if (isVerifyingIdentityRef.current) {
+                                return;
+                            }
+
+                            cleanupUserListeners();
                         
                             if (user) {
-                                const userReadStr = localStorage.getItem(`kcc_read_notifs_${user.uid}`);
-                                setReadNotifs(userReadStr ? JSON.parse(userReadStr) : []);
-                        
-                                // 🟢 安全升級：先確認 userProfiles 存在（代表已通過伺服器端邀請碼驗證），才賦予正式登入狀態與通告讀取權
-                                const profileRef = dbModule.doc(db, 'artifacts', appId, 'public', 'data', 'userProfiles', user.uid);
-                                unsubscribeProfile.current = dbModule.onSnapshot(profileRef, (snap) => {
-                                    if (snap.exists()) {
-                                        setCurrentUser(user);
-                                        const profile = snap.data();
-                                        setUserProfile(profile);
-                                        if (profile.notificationsEnabled) setPushSubscribed(true);
-
-                                        // 🟢 極致省流升級：僅監聽單一打包文件 settings/notifications_bundle (每次開啟僅耗 1 Read)
-                                        if (!unsubscribeNotif.current) {
-                                            const bundleRef = dbModule.doc(db, 'artifacts', appId, 'public', 'data', 'settings', 'notifications_bundle');
-                                            unsubscribeNotif.current = dbModule.onSnapshot(bundleRef, async (bundleSnap) => {
-                                                if (bundleSnap.exists() && Array.isArray(bundleSnap.data().items)) {
-                                                    const list = [...bundleSnap.data().items].sort((a, b) => {
-                                                        const timeA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
-                                                        const timeB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
-                                                        return timeB - timeA;
-                                                    });
-                                                    setNotificationsList(list);
-                                                } else {
-                                                    // 向下相容保護：若管理員尚未初始化單一打包檔，單次回退讀取舊集合前 50 筆
-                                                    try {
-                                                        const notifCol = dbModule.collection(db, 'artifacts', appId, 'public', 'data', 'notifications');
-                                                        const fallbackQ = dbModule.query(notifCol, dbModule.orderBy('createdAt', 'desc'), dbModule.limit(50));
-                                                        const fallbackSnap = await dbModule.getDocs(fallbackQ);
-                                                        const fallbackList = [];
-                                                        fallbackSnap.forEach(d => fallbackList.push({ id: d.id, ...d.data() }));
-                                                        fallbackList.sort((a, b) => {
-                                                            const timeA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
-                                                            const timeB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
-                                                            return timeB - timeA;
-                                                        });
-                                                        setNotificationsList(fallbackList);
-                                                    } catch (fbErr) {
-                                                        console.warn("回退讀取通告跳過:", fbErr);
-                                                    }
-                                                }
-                                            }, (err) => {
-                                                console.warn("獲取通告快取包失敗:", err);
-                                            });
-                                        }
-
-                                        // 啟動個人進度同步 (避免重複掛載)
-                                        if (!unsubscribeProgress.current) {
-                                            const progressRef = dbModule.doc(db, 'artifacts', appId, 'users', user.uid, 'data', 'progress');
-                                            unsubscribeProgress.current = dbModule.onSnapshot(progressRef, (docSnap) => {
-                                                let cloudDates = docSnap.exists() ? (docSnap.data().completedDates || []) : [];
-                                                const userLocalKey = getLocalKey(user.uid);
-                                                const localSaved = localStorage.getItem(userLocalKey);
-                                                
-                                                if (localSaved) {
-                                                    const localDates = JSON.parse(localSaved);
-                                                    const mergedDates = [...new Set([...cloudDates, ...localDates])].sort();
-                                                    if (mergedDates.length > cloudDates.length) {
-                                                        dbModule.setDoc(progressRef, { completedDates: mergedDates }, { merge: true });
-                                                        cloudDates = mergedDates;
-                                                    }
-                                                }
-                                                setCompleted(cloudDates);
-                                                localStorage.setItem(userLocalKey, JSON.stringify(cloudDates));
-                                            });
-                                        }
-
-                                        // 每次開啟工作階段僅執行一次靜默 Token 檢查，並直接傳入已讀到的 profile 避免額外讀取
-                                        if (tokenCheckedForUid.current !== user.uid) {
-                                            tokenCheckedForUid.current = user.uid;
-                                            autoSilentTokenRefresh(user, fbObj, profile);
-                                        }
-                                    } else {
-                                        // 尚未完成邀請碼驗證的暫存 Auth 狀態，不開放正式會員功能
-                                        setCurrentUser(null);
-                                        setUserProfile(null);
-                                        setNotificationsList([]);
-                                    }
-                                });
-                        
+                                // 現有已保持登入的 60+ 位會友日常開啟 App：isVerifyingIdentityRef 為 false，100% 無感直通！
+                                activateVerifiedSession(user, fbObj);
                             } else {
                                 setCurrentUser(null);
                                 setUserProfile(null);
@@ -632,10 +1042,8 @@
 
                 return () => { 
                     if (unsubscribeAuth) unsubscribeAuth();
-                    if (unsubscribeProgress.current) unsubscribeProgress.current(); 
+                    cleanupUserListeners();
                     if (unsubscribeSettings.current) unsubscribeSettings.current();
-                    if (unsubscribeProfile.current) unsubscribeProfile.current();
-                    if (unsubscribeNotif.current) unsubscribeNotif.current();
                 };
             }, []);
 
@@ -725,150 +1133,6 @@
                         await fb.dbModule.setDoc(profileRef, { completedCount: next.length, lastActive: new Date().toISOString() }, { merge: true });
                     } catch (e) { console.error("寫入雲端失敗", e); } finally { setSyncing(false); }
                 }
-            };
-
-            const AuthModal = () => {
-                const [step, setStep] = useState(1);
-                const [username, setUsername] = useState('');
-                const [selectedGroup, setSelectedGroup] = useState('');
-                const [inputInviteCode, setInputInviteCode] = useState('');
-                const [authError, setAuthError] = useState('');
-                const [processing, setProcessing] = useState(false);
-
-                if (!showAuthModal) return null;
-
-                const handleAction = async (e) => {
-                    e.preventDefault();
-                    if (username.trim().length < 2) return setAuthError('代號請至少輸入兩個字');
-                    setProcessing(true); setAuthError('');
-                    const FIXED_PASS = "KccBible@2026_AutoPass";
-                    const fakeEmail = `${username.trim().toLowerCase()}${SITE_CONFIG.pseudoEmailDomain}`;
-
-                    try {
-                        if (step === 1) {
-                            try {
-                                const signCred = await fb.authModule.signInWithEmailAndPassword(fb.auth, fakeEmail, FIXED_PASS);
-                                // 🟢 檢查是否曾經註冊中斷而缺少 userProfiles
-                                const profileRef = fb.dbModule.doc(fb.db, 'artifacts', fb.appId, 'public', 'data', 'userProfiles', signCred.user.uid);
-                                const profileSnap = await fb.dbModule.getDoc(profileRef);
-                                if (profileSnap.exists()) {
-                                    setShowAuthModal(false); 
-                                } else {
-                                    // 帳號存在但尚未通過邀請碼驗證，導向步驟 2 補齊驗證
-                                    setStep(2);
-                                }
-                            } catch (err) { 
-                                setStep(2); 
-                            }
-                        } else if (step === 2) {
-                            if (!selectedGroup) { setAuthError('請選擇你所屬的小組'); setProcessing(false); return; }
-                            if (!inputInviteCode.trim()) { setAuthError('請輸入教會專屬邀請碼'); setProcessing(false); return; }
-
-                            const cleanInviteCode = inputInviteCode.trim().toUpperCase();
-                            let targetUser = fb.auth.currentUser;
-                            let newlyCreatedAuth = false;
-
-                            // 若尚未有暫存登入，則建立新 Auth 帳號
-                            if (!targetUser || targetUser.email !== fakeEmail) {
-                                try {
-                                    const cred = await fb.authModule.createUserWithEmailAndPassword(fb.auth, fakeEmail, FIXED_PASS);
-                                    targetUser = cred.user;
-                                    newlyCreatedAuth = true;
-                                } catch (createErr) {
-                                    if (createErr.code === 'auth/email-already-in-use') {
-                                        const signCred = await fb.authModule.signInWithEmailAndPassword(fb.auth, fakeEmail, FIXED_PASS);
-                                        targetUser = signCred.user;
-                                    } else {
-                                        throw createErr;
-                                    }
-                                }
-                            }
-
-                            const guestSaved = localStorage.getItem(getLocalKey(null));
-                            const initialProgress = guestSaved ? JSON.parse(guestSaved) : [];
-                            const profileRef = fb.dbModule.doc(fb.db, 'artifacts', fb.appId, 'public', 'data', 'userProfiles', targetUser.uid);
-
-                            try {
-                                // 🟢 安全升級：直接送交 Firestore 伺服器端 Security Rules 比對 settings/secret 的邀請碼
-                                await fb.dbModule.setDoc(profileRef, { 
-                                    username: username.trim(), 
-                                    group: selectedGroup, 
-                                    role: 'user', 
-                                    inviteCode: cleanInviteCode,
-                                    completedCount: initialProgress.length, 
-                                    createdAt: new Date().toISOString() 
-                                });
-                            } catch (ruleErr) {
-                                // 邀請碼錯誤遭 Firestore 伺服器拒絕時，自動清理剛建立的空殼 Auth 帳號，避免佔用代號
-                                if (newlyCreatedAuth && fb.authModule.deleteUser) {
-                                    try { await fb.authModule.deleteUser(targetUser); } catch (delErr) { await fb.authModule.signOut(fb.auth); }
-                                } else {
-                                    await fb.authModule.signOut(fb.auth);
-                                }
-                                setAuthError('❌ 邀請碼錯誤，請向小組長查詢正確密碼');
-                                setProcessing(false);
-                                return;
-                            }
-                            
-                            if (initialProgress.length > 0) {
-                                const progressRef = fb.dbModule.doc(fb.db, 'artifacts', fb.appId, 'users', targetUser.uid, 'data', 'progress');
-                                await fb.dbModule.setDoc(progressRef, { completedDates: initialProgress }, { merge: true });
-                                localStorage.removeItem(getLocalKey(null)); 
-                            }
-                            setShowAuthModal(false);
-                        }
-                    } catch (error) { 
-                        console.error("Firebase 認證錯誤細節:", error);
-                        setAuthError(`連線異常 (${error.code || error.message})`); 
-                    } finally { setProcessing(false); }
-                };
-
-                return (
-                    <div className="fixed inset-0 bg-nature-900/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-                        <div className="bg-white rounded-[2rem] w-full max-w-md shadow-2xl overflow-hidden animate-fade-in">
-                            <div className="bg-nature-600 p-6 text-white relative">
-                                <button onClick={() => setShowAuthModal(false)} className="absolute top-4 right-4 w-8 h-8 flex items-center justify-center rounded-full hover:bg-nature-700 transition"><i className="fa-solid fa-xmark"></i></button>
-                                <h2 className="text-2xl font-bold font-serif flex items-center"><i className="fa-solid fa-cloud-arrow-up mr-3"></i> {step === 1 ? '開啟進度同步' : '首次登記資料'}</h2>
-                            </div>
-                            <div className="p-6 md:p-8">
-                                {authError && <div className="bg-red-50 text-red-600 p-3 rounded-xl text-sm mb-4 border border-red-100 font-bold">{authError}</div>}
-                                <form onSubmit={handleAction} className="space-y-4">
-                                    {step === 1 ? (
-                                        <div className="animate-fade-in">
-                                            <label className="block text-sm font-bold text-nature-800 mb-2">輸入你的個人代號 或 英文簡稱</label>
-                                            <input type="text" value={username} onChange={e=>setUsername(e.target.value.replace(/[^a-zA-Z0-9_-]/g, ''))} placeholder="例如：peter-chan" className="w-full px-4 py-3.5 rounded-xl border border-gray-200 bg-gray-50 text-lg" required />
-                                        </div>
-                                    ) : (
-                                        <div className="animate-fade-in space-y-4">
-                                            <div>
-                                                <label className="block text-sm font-bold text-nature-800 mb-2">請選擇你所屬的小組</label>
-                                                <select value={selectedGroup} onChange={e=>setSelectedGroup(e.target.value)} className="w-full px-4 py-3.5 rounded-xl border border-gray-200 bg-gray-50 text-lg" required>
-                                                    <option value="" disabled>-- 請選擇小組 --</option>
-                                                    {(appSettings.groups || []).map(g => <option key={g} value={g}>{g}</option>)}
-                                                </select>
-                                            </div>
-                                            <div>
-                                                <label className="block text-sm font-bold text-nature-800 mb-2">教會專屬邀請碼</label>
-                                                <input 
-                                                    type="text" 
-                                                    value={inputInviteCode} 
-                                                    onChange={e=>setInputInviteCode(e.target.value)} 
-                                                    placeholder="請向小組長查詢邀請碼" 
-                                                    className="w-full px-4 py-3.5 rounded-xl border border-gray-200 bg-gray-50 text-lg uppercase tracking-wider font-bold" 
-                                                    required 
-                                                />
-                                            </div>
-                                        </div>
-                                    )}
-                                    <button type="submit" disabled={processing} className="w-full bg-nature-600 hover:bg-nature-700 text-white font-bold py-4 rounded-xl transition-all shadow-md active:scale-95 disabled:opacity-50 mt-4 text-lg">
-                                        {processing ? <i className="fa-solid fa-spinner fa-spin"></i> : (step === 1 ? '確認代號' : '完成伺服器驗證並註冊')}
-                                    </button>
-                                    {step === 2 && <button type="button" onClick={() => { setStep(1); setAuthError(''); }} className="w-full py-2 text-gray-500 text-sm hover:text-gray-700 mt-2">返回修改代號</button>}
-                                </form>
-                            </div>
-                        </div>
-                    </div>
-                );
             };
 
             if (loading) return (
@@ -1338,7 +1602,14 @@
 
             return (
                 <>
-                    <AuthModal />
+                    <AuthModal
+                        show={showAuthModal}
+                        onClose={() => setShowAuthModal(false)}
+                        fb={fb}
+                        groups={appSettings.groups}
+                        isVerifyingIdentityRef={isVerifyingIdentityRef}
+                        onConfirmVerifiedLogin={(verifiedUser) => activateVerifiedSession(verifiedUser, fbRef.current)}
+                    />
                     {renderDevotionModal()} 
                     
                     <header className="bg-white/80 backdrop-blur-lg border-b border-slate-200 shadow-sm sticky top-0 z-40">
@@ -1389,7 +1660,7 @@
                                                 {pushSubscribed && <span className="text-[10px] bg-emerald-100 text-emerald-700 px-2 py-0.5 rounded-full font-bold">運行中</span>}
                                             </button>
 
-                                            <button onClick={()=>{ setCompleted([]); setCurrentUser(null); setUserProfile(null); goToCalendar(); fb.authModule.signOut(fb.auth); }} className="w-full text-left px-4 py-3 text-sm text-red-600 hover:bg-red-50 font-bold"><i className="fa-solid fa-arrow-right-from-bracket mr-2"></i> 登出帳號</button>
+                                            <button onClick={() => { cleanupUserListeners(); setCompleted([]); setCurrentUser(null); setUserProfile(null); goToCalendar(); fb.authModule.signOut(fb.auth); }} className="w-full text-left px-4 py-3 text-sm text-red-600 hover:bg-red-50 font-bold"><i className="fa-solid fa-arrow-right-from-bracket mr-2"></i> 登出帳號</button>
                                         </div>
                                     </div>
                                 ) : fb ? (
@@ -1430,9 +1701,9 @@
     <script>
         if ('serviceWorker' in navigator) {
             window.addEventListener('load', () => {
-                navigator.serviceWorker.register('./sw.js?v=261129_v1.6_SingleBundle')
+                navigator.serviceWorker.register('./sw.js?v=261201_v2.1_AntiCollision')
                     .then(registration => {
-                        console.log('✅ PWA 全能超級大腦 (SW) 啟動成功');
+                        console.log('✅ PWA 全能超級大腦 (SW v2.1) 啟動成功');
                         registration.update();
                         let refreshing;
                         navigator.serviceWorker.addEventListener('controllerchange', () => {

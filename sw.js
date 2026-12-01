@@ -1,6 +1,6 @@
 // ==========================================
 // 葵涌堂悅曆 · Service Worker (FCM & PWA)
-// 快取版本: v261129_v1.6_SingleBundle
+// 快取版本: v261201_v2.1_AntiCollision
 // ==========================================
 
 const DEFAULT_SITE_URL = 'https://ccagkc.github.io/ChurchCalendar/';
@@ -17,8 +17,6 @@ self.addEventListener('notificationclick', (event) => {
     const data = event.notification.data || {};
 
     // 3. 盡可能從各種可能位置取出自訂 url
-    //    - 你自己放的 data.url / data.link
-    //    - Firebase 內部 FCM_MSG 結構
     const rawUrl =
         data.url ||
         data.link ||
@@ -37,7 +35,7 @@ self.addEventListener('notificationclick', (event) => {
     let targetUrl = null;
     const cleanedUrl = rawUrl.trim();
 
-    // 4. 解析 URL（沿用你原本邏輯）
+    // 4. 解析 URL
     if (cleanedUrl.startsWith('?')) {
         targetUrl = DEFAULT_SITE_URL + cleanedUrl;
     } else if (cleanedUrl.startsWith('http://') || cleanedUrl.startsWith('https://')) {
@@ -94,19 +92,16 @@ firebase.initializeApp({
 
 const messaging = firebase.messaging();
 
-// 3. 背景推播：不再自己 showNotification
-//    讓 Firebase SDK 顯示原始 notification，我們只在 click 時接手
+// 3. 背景推播：讓 Firebase SDK 顯示原始 notification，我們只在 click 時接手
 messaging.onBackgroundMessage((payload) => {
     console.log('[SW] 🚨 攔截到背景推播 Payload: ', payload);
-    // ⚠️ 刻意不呼叫 self.registration.showNotification()
-    //    避免產生第二則通知
 });
 
 // ==========================================
 // 4. PWA 離線快取
 // ==========================================
-// 🟢 更新快取名稱，強制清除舊版快取並載入最新單一打包省流版
-const CACHE_NAME = 'ccagkc-pwa-cache-v261129_v1.6_SingleBundle';
+// 🟢 更新快取名稱至 v2.1，自動清除 v2.0 舊快取並熱更新防撞名引擎
+const CACHE_NAME = 'ccagkc-pwa-cache-v261201_v2.1_AntiCollision';
 const STATIC_ASSETS = [
     './',
     './index.html',
