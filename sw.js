@@ -1,6 +1,6 @@
 // ==========================================
 // 葵涌堂悅曆 · Service Worker (FCM & PWA)
-// 快取版本: v261127_v1.5_SecurityHardened
+// 快取版本: v261129_v1.6_SingleBundle
 // ==========================================
 
 const DEFAULT_SITE_URL = 'https://ccagkc.github.io/ChurchCalendar/';
@@ -105,8 +105,8 @@ messaging.onBackgroundMessage((payload) => {
 // ==========================================
 // 4. PWA 離線快取
 // ==========================================
-// 🟢 更新快取名稱，強制清除舊版快取並載入最新修復檔
-const CACHE_NAME = 'ccagkc-pwa-cache-v261127_v1.5_SecurityHardened';
+// 🟢 更新快取名稱，強制清除舊版快取並載入最新單一打包省流版
+const CACHE_NAME = 'ccagkc-pwa-cache-v261129_v1.6_SingleBundle';
 const STATIC_ASSETS = [
     './',
     './index.html',
@@ -140,7 +140,15 @@ self.addEventListener('fetch', (event) => {
     const url = new URL(req.url);
 
     if (req.method !== 'GET' || !url.protocol.startsWith('http')) return;
-    if (url.hostname.includes('googleapis.com') || url.hostname.includes('firebase') || url.hostname.includes('google-analytics')) return;
+    // 🟢 離線防清空升級：排除 docs.google.com (Google Sheet CSV)，交由前端 localStorage 快取機制安全接管
+    if (
+        url.hostname.includes('googleapis.com') ||
+        url.hostname.includes('docs.google.com') ||
+        url.hostname.includes('firebase') ||
+        url.hostname.includes('google-analytics')
+    ) {
+        return;
+    }
 
     event.respondWith(
         fetch(req)
@@ -151,6 +159,15 @@ self.addEventListener('fetch', (event) => {
                 }
                 return response;
             })
-            .catch(() => caches.match(req).then((cached) => cached || caches.match('./index.html')))
+            .catch(() =>
+                caches.match(req).then((cached) => {
+                    if (cached) return cached;
+                    // 僅針對頁面導航請求回退 index.html，避免污染非 HTML 資源
+                    if (req.mode === 'navigate') {
+                        return caches.match('./index.html');
+                    }
+                    return Response.error();
+                })
+            )
     );
 });

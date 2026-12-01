@@ -143,7 +143,11 @@
             const url = `https://docs.google.com/spreadsheets/d/${SITE_CONFIG.SPREADSHEET_ID}/gviz/tq?tqx=out:csv&sheet=${encodeURIComponent(sheetName)}`;
             const resp = await fetch(url).catch(() => null);
             if (!resp || !resp.ok) return [];
+            const contentType = resp.headers.get('content-type') || '';
+            // 防呆保護：若遭到異常回退為 HTML 頁面，直接略過解析以避免污染資料結構
+            if (contentType.includes('text/html')) return [];
             const text = await resp.text();
+            if (text.trim().startsWith('<!DOCTYPE') || text.trim().startsWith('<html')) return [];
             const rows = parseCSV(text);
             if (rows.length < 2) return [];
             const headers = rows[0].map(h => h.trim());
@@ -161,8 +165,14 @@
             const dataByDate = {};
             const dateSet = new Set();
         
-            for (const [typeKey, config] of Object.entries(CONTENT_TYPES)) {
-                const rows = await fetchSheetAsObjects(config.sheetName);
+            // 🟢 併發優化：3 張工作表同時並行請求，大幅縮短冷啟動等待時間
+            const entries = Object.entries(CONTENT_TYPES);
+            const results = await Promise.all(
+                entries.map(([, config]) => fetchSheetAsObjects(config.sheetName))
+            );
+
+            entries.forEach(([typeKey, config], idx) => {
+                const rows = results[idx];
                 for (const row of rows) {
                     const dateStr = normalizeDate(row['日期']);
                     if (!dateStr) continue;
@@ -177,7 +187,7 @@
                         dataByDate[dateStr][typeKey] = row;
                     }
                 }
-            }
+            });
         
             const allDates = Array.from(dateSet).sort();
             return { dataByDate, allDates };
@@ -275,6 +285,7 @@
             let unsubscribeSettings = useRef(null);
             let unsubscribeProfile = useRef(null);
             let unsubscribeNotif = useRef(null);
+            let tokenCheckedForUid = useRef(null);
 
             const data = {};
             const eventData = {};
@@ -345,7 +356,8 @@
                 localStorage.setItem(`kcc_read_notifs_${uid}`, JSON.stringify(updated));
             };
 
-            const autoSilentTokenRefresh = async (user, fbObj) => {
+            // 🟢 省流優化：直接複用已載入的 profileData（省去重複 getDoc 讀取），且僅在 Token 真正變更時才寫入 Firestore（0 Write 冷啟動）
+            const autoSilentTokenRefresh = async (user, fbObj, existingProfile = null) => {
                 if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
                 if (!fbObj || !fbObj.messagingModule || !fbObj.messaging || !user) return;
             
@@ -355,10 +367,16 @@
             
                 try {
                     const profileRef = fbObj.dbModule.doc(fbObj.db, 'artifacts', fbObj.appId, 'public', 'data', 'userProfiles', user.uid);
-                    const profileSnap = await fbObj.dbModule.getDoc(profileRef);
+                    let existingData = existingProfile;
+
+                    if (!existingData) {
+                        const profileSnap = await fbObj.dbModule.getDoc(profileRef);
+                        if (!profileSnap.exists()) return;
+                        existingData = profileSnap.data();
+                    }
             
                     // 🟢 確保是已通過邀請碼驗證的正式會友才更新推播 Token
-                    if (!profileSnap.exists() || profileSnap.data().notificationsEnabled === false) {
+                    if (!existingData || existingData.notificationsEnabled === false) {
                         return;
                     }
             
@@ -369,12 +387,13 @@
                     });
             
                     if (freshToken) {
-                        await fbObj.dbModule.setDoc(profileRef, { 
-                            fcmToken: freshToken, 
-                            notificationsEnabled: true,
-                            lastTokenRefresh: new Date().toISOString()
-                        }, { merge: true });
-            
+                        if (existingData.fcmToken !== freshToken || existingData.notificationsEnabled !== true) {
+                            await fbObj.dbModule.setDoc(profileRef, { 
+                                fcmToken: freshToken, 
+                                notificationsEnabled: true,
+                                lastTokenRefresh: new Date().toISOString()
+                            }, { merge: true });
+                        }
                         setPushSubscribed(true);
                     }
                 } catch (e) {
@@ -498,9 +517,10 @@
                         });
 
                         unsubscribeAuth = authModule.onAuthStateChanged(auth, (user) => {
-                            if (unsubscribeProfile.current) unsubscribeProfile.current();
-                            if (unsubscribeProgress.current) unsubscribeProgress.current();
-                            if (unsubscribeNotif.current) unsubscribeNotif.current(); 
+                            if (unsubscribeProfile.current) { unsubscribeProfile.current(); unsubscribeProfile.current = null; }
+                            if (unsubscribeProgress.current) { unsubscribeProgress.current(); unsubscribeProgress.current = null; }
+                            if (unsubscribeNotif.current) { unsubscribeNotif.current(); unsubscribeNotif.current = null; }
+                            tokenCheckedForUid.current = null;
                         
                             if (user) {
                                 const userReadStr = localStorage.getItem(`kcc_read_notifs_${user.uid}`);
@@ -515,23 +535,37 @@
                                         setUserProfile(profile);
                                         if (profile.notificationsEnabled) setPushSubscribed(true);
 
-                                        // 啟動通告監聽 (避免重複掛載)
+                                        // 🟢 極致省流升級：僅監聽單一打包文件 settings/notifications_bundle (每次開啟僅耗 1 Read)
                                         if (!unsubscribeNotif.current) {
-                                            const notifCol = dbModule.collection(db, 'artifacts', appId, 'public', 'data', 'notifications');
-                                            const notifQuery = dbModule.query(notifCol, dbModule.orderBy('createdAt', 'desc'));
-                                            unsubscribeNotif.current = dbModule.onSnapshot(notifQuery, (snapshot) => {
-                                                const list = [];
-                                                snapshot.forEach(doc => {
-                                                    list.push({ id: doc.id, ...doc.data() });
-                                                });
-                                                list.sort((a, b) => {
-                                                    const timeA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
-                                                    const timeB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
-                                                    return timeB - timeA;
-                                                });
-                                                setNotificationsList(list);
+                                            const bundleRef = dbModule.doc(db, 'artifacts', appId, 'public', 'data', 'settings', 'notifications_bundle');
+                                            unsubscribeNotif.current = dbModule.onSnapshot(bundleRef, async (bundleSnap) => {
+                                                if (bundleSnap.exists() && Array.isArray(bundleSnap.data().items)) {
+                                                    const list = [...bundleSnap.data().items].sort((a, b) => {
+                                                        const timeA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
+                                                        const timeB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
+                                                        return timeB - timeA;
+                                                    });
+                                                    setNotificationsList(list);
+                                                } else {
+                                                    // 向下相容保護：若管理員尚未初始化單一打包檔，單次回退讀取舊集合前 50 筆
+                                                    try {
+                                                        const notifCol = dbModule.collection(db, 'artifacts', appId, 'public', 'data', 'notifications');
+                                                        const fallbackQ = dbModule.query(notifCol, dbModule.orderBy('createdAt', 'desc'), dbModule.limit(50));
+                                                        const fallbackSnap = await dbModule.getDocs(fallbackQ);
+                                                        const fallbackList = [];
+                                                        fallbackSnap.forEach(d => fallbackList.push({ id: d.id, ...d.data() }));
+                                                        fallbackList.sort((a, b) => {
+                                                            const timeA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
+                                                            const timeB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
+                                                            return timeB - timeA;
+                                                        });
+                                                        setNotificationsList(fallbackList);
+                                                    } catch (fbErr) {
+                                                        console.warn("回退讀取通告跳過:", fbErr);
+                                                    }
+                                                }
                                             }, (err) => {
-                                                console.warn("獲取歷史通知失敗:", err);
+                                                console.warn("獲取通告快取包失敗:", err);
                                             });
                                         }
 
@@ -556,7 +590,11 @@
                                             });
                                         }
 
-                                        autoSilentTokenRefresh(user, fbObj);
+                                        // 每次開啟工作階段僅執行一次靜默 Token 檢查，並直接傳入已讀到的 profile 避免額外讀取
+                                        if (tokenCheckedForUid.current !== user.uid) {
+                                            tokenCheckedForUid.current = user.uid;
+                                            autoSilentTokenRefresh(user, fbObj, profile);
+                                        }
                                     } else {
                                         // 尚未完成邀請碼驗證的暫存 Auth 狀態，不開放正式會員功能
                                         setCurrentUser(null);
@@ -603,6 +641,7 @@
 
             useEffect(() => {
                 const load = async () => {
+                    let hasValidCache = false;
                     try {
                         const urlParams = new URLSearchParams(window.location.search);
                         const urlDate = urlParams.get('date');
@@ -610,40 +649,46 @@
                         const cachedStr = localStorage.getItem(SITE_CONFIG.cacheKey);
                         if (cachedStr) {
                             const cached = JSON.parse(cachedStr);
-                            setDataByDate(cached.dataByDate || {});
-                            setAllDates(cached.allDates || []);
-                            if (urlDate && cached.dataByDate?.[urlDate]) {
-                                goToDate(urlDate);
-                                const parts = urlDate.split('-');
-                                setCurrentViewMonth(new Date(parseInt(parts[0]), parseInt(parts[1]) - 1, 1));
-                            } else {
-                                initViewMonth(cached.allDates || [], cached.dataByDate || {});
+                            if (cached && Array.isArray(cached.allDates) && cached.allDates.length > 0) {
+                                hasValidCache = true;
+                                setDataByDate(cached.dataByDate || {});
+                                setAllDates(cached.allDates);
+                                if (urlDate && cached.dataByDate?.[urlDate]) {
+                                    goToDate(urlDate);
+                                    const parts = urlDate.split('-');
+                                    setCurrentViewMonth(new Date(parseInt(parts[0]), parseInt(parts[1]) - 1, 1));
+                                } else {
+                                    initViewMonth(cached.allDates, cached.dataByDate || {});
+                                }
+                                setLoading(false);
                             }
-                            setLoading(false);
                         }
 
                         const { dataByDate: freshData, allDates: freshDates } = await loadAllContent();
 
-                        setDataByDate(freshData);
-                        setAllDates(freshDates);
-                        localStorage.setItem(SITE_CONFIG.cacheKey, JSON.stringify({
-                            dataByDate: freshData,
-                            allDates: freshDates
-                        }));
+                        // 🟢 離線防清空保護：僅在成功取得有效遠端日期資料時，才更新畫面與覆寫 localStorage 快取
+                        if (freshDates.length > 0) {
+                            setDataByDate(freshData);
+                            setAllDates(freshDates);
+                            localStorage.setItem(SITE_CONFIG.cacheKey, JSON.stringify({
+                                dataByDate: freshData,
+                                allDates: freshDates
+                            }));
 
-                        if (!cachedStr) {
-                            if (urlDate && freshData[urlDate]) {
-                                goToDate(urlDate);
-                                const parts = urlDate.split('-');
-                                setCurrentViewMonth(new Date(parseInt(parts[0]), parseInt(parts[1]) - 1, 1));
-                            } else {
-                                initViewMonth(freshDates, freshData);
+                            if (!hasValidCache) {
+                                if (urlDate && freshData[urlDate]) {
+                                    goToDate(urlDate);
+                                    const parts = urlDate.split('-');
+                                    setCurrentViewMonth(new Date(parseInt(parts[0]), parseInt(parts[1]) - 1, 1));
+                                } else {
+                                    initViewMonth(freshDates, freshData);
+                                }
                             }
                         }
                         setLoading(false);
                     } catch (e) {
                         console.error(e);
-                        if (Object.keys(dataByDate).length === 0) setError(e.message);
+                        if (!hasValidCache && Object.keys(dataByDate).length === 0) setError(e.message);
                         setLoading(false);
                     }
                 };
@@ -1385,7 +1430,7 @@
     <script>
         if ('serviceWorker' in navigator) {
             window.addEventListener('load', () => {
-                navigator.serviceWorker.register('./sw.js?v=261127_v1.5_SecurityHardened')
+                navigator.serviceWorker.register('./sw.js?v=261129_v1.6_SingleBundle')
                     .then(registration => {
                         console.log('✅ PWA 全能超級大腦 (SW) 啟動成功');
                         registration.update();
