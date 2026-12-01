@@ -96,6 +96,110 @@
         };
 
         const FIXED_AUTH_PASS = "KccBible@2026_AutoPass";
+        const DEVICE_SECRET_STORAGE_KEY = "kcc_device_trust_secret_v1";
+        const AUTH_PENDING_LOCK_KEY = "kcc_auth_pending_verify_v2";
+        const MAX_TRUSTED_DEVICES = 5;
+
+        // ============================================================================
+        // 🔐 v2.2 裝置信任憑證密碼學模組 (256-bit 本機隨機金鑰 + SHA-256 單向指紋)
+        //    原始金鑰永不離開手機沙盒；登出亦保留本機金鑰，實現「同機重登免輸邀請碼」
+        // ============================================================================
+        let memoryFallbackDeviceSecret = null;
+
+        const setAuthPendingLock = (locked) => {
+            try {
+                if (locked) localStorage.setItem(AUTH_PENDING_LOCK_KEY, '1');
+                else localStorage.removeItem(AUTH_PENDING_LOCK_KEY);
+            } catch (e) {}
+        };
+
+        const hasAuthPendingLock = () => {
+            try { return localStorage.getItem(AUTH_PENDING_LOCK_KEY) === '1'; } catch (e) { return false; }
+        };
+
+        // 純 JS SHA-256 備援引擎（確保非 HTTPS 本機測試環境亦能產出標準 64 字元雜湊指紋）
+        const sha256PureJS = (ascii) => {
+            const rightRotate = (value, amount) => (value >>> amount) | (value << (32 - amount));
+            const maxWord = Math.pow(2, 32);
+            let result = '';
+            const words = [];
+            const asciiBitLength = ascii.length * 8;
+            let hash = [];
+            const k = [];
+            let primeCounter = 0;
+            const isComposite = {};
+            for (let candidate = 2; primeCounter < 64; candidate++) {
+                if (!isComposite[candidate]) {
+                    for (let i = 0; i < 313; i += candidate) isComposite[i] = candidate;
+                    hash[primeCounter] = (Math.pow(candidate, 0.5) * maxWord) | 0;
+                    k[primeCounter++] = (Math.pow(candidate, 1 / 3) * maxWord) | 0;
+                }
+            }
+            ascii += '\x80';
+            while ((ascii.length % 64) - 56) ascii += '\x00';
+            for (let i = 0; i < ascii.length; i++) {
+                words[i >> 2] |= ascii.charCodeAt(i) << (((3 - i) % 4) * 8);
+            }
+            words[words.length] = (asciiBitLength / maxWord) | 0;
+            words[words.length] = asciiBitLength;
+            for (let j = 0; j < words.length;) {
+                const w = words.slice(j, (j += 16));
+                const oldHash = hash.slice(0);
+                for (let i = 0; i < 64; i++) {
+                    const w15 = w[i - 15], w2 = w[i - 2];
+                    const a = hash[0], e = hash[4];
+                    const temp1 = hash[7] + (rightRotate(e, 6) ^ rightRotate(e, 11) ^ rightRotate(e, 25)) + ((e & hash[5]) ^ (~e & hash[6])) + k[i] +
+                        (w[i] = i < 16 ? w[i] : (w[i - 16] + (rightRotate(w15, 7) ^ rightRotate(w15, 18) ^ (w15 >>> 3)) + w[i - 7] + (rightRotate(w2, 17) ^ rightRotate(w2, 19) ^ (w2 >>> 10))) | 0);
+                    const temp2 = (rightRotate(a, 2) ^ rightRotate(a, 13) ^ rightRotate(a, 22)) + ((a & hash[1]) ^ (a & hash[2]) ^ (hash[1] & hash[2]));
+                    hash = [(temp1 + temp2) | 0].concat(hash);
+                    hash[4] = (hash[4] + temp1) | 0;
+                    hash.pop();
+                }
+                for (let i = 0; i < 8; i++) hash[i] = (hash[i] + oldHash[i]) | 0;
+            }
+            for (let i = 0; i < 8; i++) {
+                for (let j = 3; j + 1; j--) {
+                    const b = (hash[i] >> (j * 8)) & 255;
+                    result += (b < 16 ? '0' : '') + b.toString(16);
+                }
+            }
+            return result;
+        };
+
+        const generateRandomDeviceSecret = () => {
+            if (window.crypto && window.crypto.randomUUID) {
+                return `${window.crypto.randomUUID()}-${window.crypto.randomUUID()}`;
+            }
+            if (window.crypto && window.crypto.getRandomValues) {
+                const arr = new Uint8Array(32);
+                window.crypto.getRandomValues(arr);
+                return Array.from(arr, b => b.toString(16).padStart(2, '0')).join('');
+            }
+            return `kcc-${Date.now()}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`;
+        };
+
+        const getOrCreateDeviceHash = async () => {
+            let rawSecret = null;
+            try {
+                rawSecret = localStorage.getItem(DEVICE_SECRET_STORAGE_KEY);
+                if (!rawSecret || rawSecret.length < 16) {
+                    rawSecret = generateRandomDeviceSecret();
+                    localStorage.setItem(DEVICE_SECRET_STORAGE_KEY, rawSecret);
+                }
+            } catch (e) {
+                if (!memoryFallbackDeviceSecret) memoryFallbackDeviceSecret = generateRandomDeviceSecret();
+                rawSecret = memoryFallbackDeviceSecret;
+            }
+
+            if (window.crypto && window.crypto.subtle) {
+                try {
+                    const msgBuffer = new TextEncoder().encode(rawSecret);
+                    const hashBuffer = await window.crypto.subtle.digest('SHA-256', msgBuffer);
+                    return Array.from(new Uint8Array(hashBuffer)).map(b => b.toString(16).padStart(2, '0')).join('');
+                } catch (e) {}
+            }
+            return sha256PureJS(rawSecret);
+        };
         
         const CONTENT_TYPES = {
             bible: {
@@ -252,22 +356,25 @@
         };
 
         // ============================================================================
-        // 🟢 v2.1 獨立頂層元件：防撞名與零資料污染雙軌驗證視窗 (AuthModal)
-        //    抽離於 App 之外，根除 React 重繪時輸入框失去焦點 (Lost Focus) 問題
+        // 🟢 v2.2 獨立頂層元件：裝置信任憑證 + 防撞名與防盲猜雙軌驗證視窗 (AuthModal)
         // ============================================================================
         const AuthModal = ({ show, onClose, fb, groups, isVerifyingIdentityRef, onConfirmVerifiedLogin }) => {
-            const [mode, setMode] = useState('login'); // 'login' (已有代號登入) | 'register' (首次登記新代號)
+            const [mode, setMode] = useState('login'); // 'login' | 'register'
             const [username, setUsername] = useState('');
             const [selectedGroup, setSelectedGroup] = useState('');
             const [inputInviteCode, setInputInviteCode] = useState('');
-            const [pendingConfirm, setPendingConfirm] = useState(null); // { user, profile } 待本人二次確認的資料
+            const [verifyInviteInput, setVerifyInviteInput] = useState('');
+            const [pendingDeviceVerify, setPendingDeviceVerify] = useState(null); // { user, profile, cleanName } 陌生裝置待驗邀請碼
+            const [pendingConfirm, setPendingConfirm] = useState(null); // { user, profile, wasAlreadyTrusted, previousTrusted, verifiedCodeUsed }
             const [authError, setAuthError] = useState('');
             const [processing, setProcessing] = useState(false);
 
             useEffect(() => {
                 if (show) {
                     setMode('login');
+                    setPendingDeviceVerify(null);
                     setPendingConfirm(null);
+                    setVerifyInviteInput('');
                     setAuthError('');
                     setProcessing(false);
                 }
@@ -275,29 +382,30 @@
 
             if (!show) return null;
 
-            // 安全關閉視窗：若正處於「待二次確認身分」暫存狀態，強制登出以防背景殘留別人帳號
-            const handleSafeDismiss = async () => {
-                if (pendingConfirm && fb?.auth) {
+            const cleanupTemporaryAuth = async () => {
+                if ((pendingConfirm || pendingDeviceVerify) && fb?.auth) {
                     try { await fb.authModule.signOut(fb.auth); } catch (e) {}
                 }
+                setAuthPendingLock(false);
                 isVerifyingIdentityRef.current = false;
+                setPendingDeviceVerify(null);
                 setPendingConfirm(null);
+                setVerifyInviteInput('');
+            };
+
+            const handleSafeDismiss = async () => {
+                await cleanupTemporaryAuth();
                 setAuthError('');
                 onClose();
             };
 
-            // 切換「已有代號登入 / 首次登記」分頁
             const switchMode = async (nextMode) => {
-                if (pendingConfirm && fb?.auth) {
-                    try { await fb.authModule.signOut(fb.auth); } catch (e) {}
-                }
-                isVerifyingIdentityRef.current = false;
-                setPendingConfirm(null);
+                await cleanupTemporaryAuth();
                 setAuthError('');
                 setMode(nextMode);
             };
 
-            // 路徑 1：舊會友「已有代號登入」 -> 先上鎖隔離，讀取小組供本人二次確認
+            // 路徑 1：已有代號登入 -> 檢查本機是否持有匹配的裝置信任憑證
             const handleLoginCheck = async (e) => {
                 e.preventDefault();
                 const cleanName = username.trim();
@@ -308,8 +416,9 @@
                 setAuthError('');
                 const fakeEmail = `${cleanName.toLowerCase()}${SITE_CONFIG.pseudoEmailDomain}`;
 
-                // 🔒 上鎖：阻止外層 onAuthStateChanged 自動合併訪客進度或載入通告
+                // 🔒 同步寫入防重整鎖與記憶體閘門，徹底阻斷背景搶跑或按 F5 繞過驗證
                 isVerifyingIdentityRef.current = true;
+                setAuthPendingLock(true);
 
                 try {
                     const signCred = await fb.authModule.signInWithEmailAndPassword(fb.auth, fakeEmail, FIXED_AUTH_PASS);
@@ -317,22 +426,43 @@
                     const profileSnap = await fb.dbModule.getDoc(profileRef);
 
                     if (profileSnap.exists()) {
-                        // 找到正式會友檔案，彈出「所屬小組 + 已讀天數」二次確認卡片
-                        setPendingConfirm({
-                            user: signCred.user,
-                            profile: profileSnap.data()
-                        });
+                        const profileData = profileSnap.data();
+                        const myDeviceHash = await getOrCreateDeviceHash();
+                        const trustedList = Array.isArray(profileData.trustedDevices) ? profileData.trustedDevices : [];
+
+                        if (trustedList.includes(myDeviceHash)) {
+                            // ✅ 已綁定之常用裝置（例如同機誤按登出後重登）：免輸邀請碼，直接進入本人小組確認
+                            setPendingConfirm({
+                                user: signCred.user,
+                                profile: profileData,
+                                wasAlreadyTrusted: true,
+                                previousTrusted: trustedList,
+                                verifiedCodeUsed: null
+                            });
+                        } else {
+                            // 🔒 陌生新裝置（或街外人士盲猜短代號）：完全隱藏小組與進度資訊，強制核對最新一期邀請碼
+                            setVerifyInviteInput('');
+                            setPendingDeviceVerify({
+                                user: signCred.user,
+                                profile: profileData,
+                                cleanName
+                            });
+                        }
                     } else {
-                        // 屬於先前註冊中斷的殘留空殼帳號，無縫引導至「首次登記」補齊小組與邀請碼
+                        // 殘留無主空殼帳號，引導至首次登記補齊資料
                         await fb.authModule.signOut(fb.auth);
+                        setAuthPendingLock(false);
                         isVerifyingIdentityRef.current = false;
                         setMode('register');
                         setAuthError(`ℹ️ 代號「${cleanName}」尚未完成首次登記，請選擇小組並輸入邀請碼以完成啟用。`);
                     }
                 } catch (err) {
+                    setAuthPendingLock(false);
                     isVerifyingIdentityRef.current = false;
                     if (err.code === 'auth/user-not-found' || err.code === 'auth/invalid-credential' || err.code === 'auth/wrong-password') {
                         setAuthError(`🔍 找不到代號「${cleanName}」的登記紀錄。若您是首次使用，請點擊上方「首次登記新代號」！`);
+                    } else if (err.code === 'auth/too-many-requests') {
+                        setAuthError('⏳ 嘗試次數過多，系統已啟動安全保護，請稍候再試。');
                     } else {
                         console.error("登入檢查異常:", err);
                         setAuthError(`連線異常 (${err.code || err.message})`);
@@ -342,30 +472,88 @@
                 }
             };
 
-            // 確認為本人：解鎖閘門並啟動完整雲端同步
+            // 路徑 1B：陌生裝置提交當期邀請碼，交由 Firestore Rules 伺服器端核驗並寫入裝置指紋
+            const handleVerifyNewDevice = async (e) => {
+                e.preventDefault();
+                if (!pendingDeviceVerify || !fb) return;
+                const cleanInvite = verifyInviteInput.trim().toUpperCase();
+                if (!cleanInvite) return setAuthError('請輸入教會專屬邀請碼');
+
+                setProcessing(true);
+                setAuthError('');
+
+                try {
+                    const { user, profile } = pendingDeviceVerify;
+                    const myDeviceHash = await getOrCreateDeviceHash();
+                    const prevList = Array.isArray(profile.trustedDevices)
+                        ? profile.trustedDevices.filter(h => typeof h === 'string' && h.length === 64 && h !== myDeviceHash)
+                        : [];
+                    // FIFO 環狀保留最近 5 台信任裝置
+                    const nextTrusted = [...prevList, myDeviceHash].slice(-MAX_TRUSTED_DEVICES);
+
+                    const profileRef = fb.dbModule.doc(fb.db, 'artifacts', fb.appId, 'public', 'data', 'userProfiles', user.uid);
+                    await fb.dbModule.setDoc(profileRef, {
+                        trustedDevices: nextTrusted,
+                        verifiedInviteCode: cleanInvite,
+                        lastDeviceBoundAt: new Date().toISOString()
+                    }, { merge: true });
+
+                    // 伺服器核驗通過！轉入本人小組確認畫面
+                    setPendingDeviceVerify(null);
+                    setPendingConfirm({
+                        user,
+                        profile: { ...profile, trustedDevices: nextTrusted },
+                        wasAlreadyTrusted: false,
+                        previousTrusted: prevList,
+                        verifiedCodeUsed: cleanInvite
+                    });
+                } catch (err) {
+                    console.warn("新裝置邀請碼驗證遭拒:", err);
+                    setAuthError('❌ 邀請碼錯誤或已更新！請向小組長查詢最新一期教會邀請碼。');
+                } finally {
+                    setProcessing(false);
+                }
+            };
+
+            const handleCancelDeviceVerify = async () => {
+                await cleanupTemporaryAuth();
+                setAuthError('');
+            };
+
+            // 確認為本人：解除所有鎖定並啟動完整雲端同步
             const handleConfirmIdentity = () => {
                 if (!pendingConfirm) return;
                 const { user } = pendingConfirm;
+                setAuthPendingLock(false);
                 isVerifyingIdentityRef.current = false;
                 setPendingConfirm(null);
                 onConfirmVerifiedLogin(user);
                 onClose();
             };
 
-            // 發現撞名（不是本人）：立即登出隔離，並引導改取專屬新代號
+            // 發現撞名（不是本人）：若剛寫入過新裝置指紋則自動還原，並立即登出引導改取新代號
             const handleRejectIdentity = async () => {
                 const collidedName = username.trim();
-                if (fb?.auth) {
-                    try { await fb.authModule.signOut(fb.auth); } catch (e) {}
+                setProcessing(true);
+                try {
+                    if (pendingConfirm && !pendingConfirm.wasAlreadyTrusted && pendingConfirm.verifiedCodeUsed && fb?.db) {
+                        const profileRef = fb.dbModule.doc(fb.db, 'artifacts', fb.appId, 'public', 'data', 'userProfiles', pendingConfirm.user.uid);
+                        await fb.dbModule.setDoc(profileRef, {
+                            trustedDevices: pendingConfirm.previousTrusted || [],
+                            verifiedInviteCode: pendingConfirm.verifiedCodeUsed,
+                            lastDeviceBoundAt: new Date().toISOString()
+                        }, { merge: true }).catch(() => {});
+                    }
+                } finally {
+                    await cleanupTemporaryAuth();
+                    setProcessing(false);
+                    setMode('register');
+                    setUsername('');
+                    setAuthError(`💡 原來「${collidedName}」是另一位組員！請在下方為自己設定一個專屬代號（例如：${collidedName}-chan 或 ${collidedName}02）。`);
                 }
-                isVerifyingIdentityRef.current = false;
-                setPendingConfirm(null);
-                setMode('register');
-                setUsername('');
-                setAuthError(`💡 原來「${collidedName}」是另一位組員！請在下方為自己設定一個專屬代號（例如：${collidedName}-chan 或 ${collidedName}02）。`);
             };
 
-            // 路徑 2：新會友「首次登記新代號」 -> 直接由 Auth 唯一索引攔截重複代號 (0 Read 防撞名)
+            // 路徑 2：首次登記新代號 -> Auth 零讀取防撞名 + 伺服器驗證邀請碼 + 同步綁定首台信任裝置
             const handleRegisterSubmit = async (e) => {
                 e.preventDefault();
                 const cleanName = username.trim();
@@ -379,37 +567,35 @@
                 const cleanInviteCode = inputInviteCode.trim().toUpperCase();
                 const fakeEmail = `${cleanName.toLowerCase()}${SITE_CONFIG.pseudoEmailDomain}`;
 
-                // 🔒 註冊驗證期間暫時上鎖，待 userProfiles 通過邀請碼驗證寫入成功後才正式放行
                 isVerifyingIdentityRef.current = true;
+                setAuthPendingLock(true);
 
                 try {
                     let targetUser = null;
                     let newlyCreatedAuth = false;
 
                     try {
-                        // 直接向 Firebase Auth 申請建立新帳號
                         const cred = await fb.authModule.createUserWithEmailAndPassword(fb.auth, fakeEmail, FIXED_AUTH_PASS);
                         targetUser = cred.user;
                         newlyCreatedAuth = true;
                     } catch (createErr) {
                         if (createErr.code === 'auth/email-already-in-use') {
-                            // 檢查是否為「沒有 userProfiles 的殘留空殼帳號」，抑或「已被正式會友使用的代號」
                             try {
                                 const signCred = await fb.authModule.signInWithEmailAndPassword(fb.auth, fakeEmail, FIXED_AUTH_PASS);
                                 const checkRef = fb.dbModule.doc(fb.db, 'artifacts', fb.appId, 'public', 'data', 'userProfiles', signCred.user.uid);
                                 const checkSnap = await fb.dbModule.getDoc(checkRef);
 
                                 if (checkSnap.exists()) {
-                                    // 🛑 真正撞名！立即登出切斷連線，絕不觸碰舊會友資料
                                     await fb.authModule.signOut(fb.auth);
+                                    setAuthPendingLock(false);
                                     isVerifyingIdentityRef.current = false;
                                     setAuthError(`⚠️ 代號「${cleanName}」已有其他弟兄姊妹使用！請加上姓氏或數字（例如：${cleanName}-chan 或 ${cleanName}02）。`);
                                     setProcessing(false);
                                     return;
                                 }
-                                // 確認只是無主空殼帳號，允許繼續完成註冊
                                 targetUser = signCred.user;
                             } catch (innerErr) {
+                                setAuthPendingLock(false);
                                 isVerifyingIdentityRef.current = false;
                                 setAuthError(`⚠️ 代號「${cleanName}」已被使用，請改用如 ${cleanName}-chan 或加上數字！`);
                                 setProcessing(false);
@@ -420,27 +606,29 @@
                         }
                     }
 
+                    const myDeviceHash = await getOrCreateDeviceHash();
                     const guestSaved = localStorage.getItem(getLocalKey(null));
                     const initialProgress = guestSaved ? JSON.parse(guestSaved) : [];
                     const profileRef = fb.dbModule.doc(fb.db, 'artifacts', fb.appId, 'public', 'data', 'userProfiles', targetUser.uid);
 
                     try {
-                        // 送交 Firestore 伺服器端 Security Rules 比對私密邀請碼
                         await fb.dbModule.setDoc(profileRef, { 
                             username: cleanName, 
                             group: selectedGroup, 
                             role: 'user', 
                             inviteCode: cleanInviteCode,
+                            trustedDevices: [myDeviceHash],
+                            lastDeviceBoundAt: new Date().toISOString(),
                             completedCount: initialProgress.length, 
                             createdAt: new Date().toISOString() 
                         });
                     } catch (ruleErr) {
-                        // 邀請碼錯誤遭拒時，自動清理剛建立的空殼 Auth 帳號，不佔用代號
                         if (newlyCreatedAuth && fb.authModule.deleteUser) {
                             try { await fb.authModule.deleteUser(targetUser); } catch (delErr) { await fb.authModule.signOut(fb.auth); }
                         } else {
                             await fb.authModule.signOut(fb.auth);
                         }
+                        setAuthPendingLock(false);
                         isVerifyingIdentityRef.current = false;
                         setAuthError('❌ 邀請碼錯誤，請向小組長查詢正確密碼');
                         setProcessing(false);
@@ -453,11 +641,12 @@
                         localStorage.removeItem(getLocalKey(null));
                     }
 
-                    // 🔓 註冊與邀請碼驗證全部成功，解鎖並啟動正式雲端同步
+                    setAuthPendingLock(false);
                     isVerifyingIdentityRef.current = false;
                     onConfirmVerifiedLogin(targetUser);
                     onClose();
                 } catch (error) {
+                    setAuthPendingLock(false);
                     isVerifyingIdentityRef.current = false;
                     console.error("註冊流程錯誤:", error);
                     setAuthError(`連線異常 (${error.code || error.message})`);
@@ -465,6 +654,8 @@
                     setProcessing(false);
                 }
             };
+
+            const isSubStep = !!(pendingConfirm || pendingDeviceVerify);
 
             return (
                 <div className="fixed inset-0 bg-nature-900/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
@@ -474,15 +665,14 @@
                                 <i className="fa-solid fa-xmark"></i>
                             </button>
                             <h2 className="text-2xl font-bold font-serif flex items-center">
-                                <i className="fa-solid fa-cloud-arrow-up mr-3"></i>
-                                {pendingConfirm ? '確認會友身分' : '會友雲端同步與通告'}
+                                <i className={`fa-solid ${pendingDeviceVerify ? 'fa-shield-halved' : 'fa-cloud-arrow-up'} mr-3`}></i>
+                                {pendingDeviceVerify ? '新裝置安全驗證' : pendingConfirm ? '確認會友身分' : '會友雲端同步與通告'}
                             </h2>
                             <p className="text-nature-100 text-xs mt-1">跨裝置保存讀經進度 · 查閱教會最新動態</p>
                         </div>
 
                         <div className="p-6 md:p-8">
-                            {/* 頂部雙入口分流切換器（待確認畫面時隱藏） */}
-                            {!pendingConfirm && (
+                            {!isSubStep && (
                                 <div className="grid grid-cols-2 bg-slate-100 p-1 rounded-2xl mb-6 border border-slate-200">
                                     <button
                                         type="button"
@@ -515,14 +705,58 @@
                                 </div>
                             )}
 
-                            {/* 狀態 A：舊會友登入之「所屬小組二次確認卡片」（防撞名核心防線） */}
-                            {pendingConfirm ? (
+                            {/* 子畫面 1：陌生新裝置強制核對最新邀請碼（隱藏小組與進度，徹底阻擋街外盲猜） */}
+                            {pendingDeviceVerify ? (
+                                <form onSubmit={handleVerifyNewDevice} className="space-y-4 animate-fade-in">
+                                    <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 text-amber-900 text-xs leading-relaxed">
+                                        <div className="font-bold text-sm mb-1 flex items-center text-amber-800">
+                                            <i className="fa-solid fa-lock mr-2"></i>
+                                            首次在此裝置登入「{pendingDeviceVerify.cleanName}」
+                                        </div>
+                                        為保護教會內部通告與個人紀錄，新裝置首次登入請輸入一次<strong>教會專屬邀請碼</strong>。驗證通過後，此手機／電腦將自動記住信任狀態，日後免再輸入！
+                                    </div>
+
+                                    <div>
+                                        <label className="block text-sm font-bold text-nature-800 mb-2">教會專屬邀請碼</label>
+                                        <input
+                                            type="text"
+                                            value={verifyInviteInput}
+                                            onChange={e => setVerifyInviteInput(e.target.value)}
+                                            placeholder="請輸入當期有效邀請碼"
+                                            className="w-full px-4 py-3.5 rounded-xl border border-gray-200 bg-gray-50 text-lg uppercase tracking-wider font-bold focus:outline-none focus:border-nature-500"
+                                            required
+                                            autoFocus
+                                        />
+                                    </div>
+
+                                    <div className="space-y-2.5 pt-1">
+                                        <button
+                                            type="submit"
+                                            disabled={processing}
+                                            className="w-full bg-nature-600 hover:bg-nature-700 text-white font-bold py-4 rounded-xl transition-all shadow-md active:scale-95 disabled:opacity-50 text-base flex items-center justify-center gap-2"
+                                        >
+                                            {processing ? <i className="fa-solid fa-spinner fa-spin"></i> : <><i className="fa-solid fa-key"></i> 驗證邀請碼並綁定此裝置</>}
+                                        </button>
+                                        <button
+                                            type="button"
+                                            disabled={processing}
+                                            onClick={handleCancelDeviceVerify}
+                                            className="w-full bg-slate-100 hover:bg-slate-200 text-slate-600 font-bold py-3 rounded-xl transition text-sm"
+                                        >
+                                            返回重輸代號 / 改去首次登記
+                                        </button>
+                                    </div>
+                                </form>
+                            ) : pendingConfirm ? (
+                                /* 子畫面 2：已信任裝置或剛通過邀請碼驗證後之「本人小組確認卡片」 */
                                 <div className="space-y-5 animate-fade-in">
                                     <div className="bg-nature-50 border-2 border-nature-200 rounded-2xl p-5 text-center space-y-2">
                                         <div className="w-12 h-12 bg-nature-600 text-white rounded-full flex items-center justify-center mx-auto text-xl shadow-sm">
                                             <i className="fa-solid fa-user-check"></i>
                                         </div>
-                                        <p className="text-xs font-bold text-nature-600 tracking-widest uppercase pt-1">歡迎回來 · 請核對您的資料</p>
+                                        <p className="text-xs font-bold text-emerald-700 tracking-wide pt-1">
+                                            {pendingConfirm.wasAlreadyTrusted ? '✓ 已識別為您的常用裝置（免輸邀請碼）' : '✓ 裝置邀請碼驗證通過'}
+                                        </p>
                                         <div className="text-2xl font-bold text-slate-800">
                                             {pendingConfirm.profile.username || username.trim()}
                                         </div>
@@ -538,6 +772,7 @@
                                     <div className="space-y-2.5">
                                         <button
                                             type="button"
+                                            disabled={processing}
                                             onClick={handleConfirmIdentity}
                                             className="w-full bg-nature-600 hover:bg-nature-700 text-white font-bold py-4 rounded-xl transition-all shadow-md active:scale-95 text-base flex items-center justify-center gap-2"
                                         >
@@ -545,6 +780,7 @@
                                         </button>
                                         <button
                                             type="button"
+                                            disabled={processing}
                                             onClick={handleRejectIdentity}
                                             className="w-full bg-slate-100 hover:bg-slate-200 text-slate-600 font-bold py-3 rounded-xl transition text-sm"
                                         >
@@ -553,7 +789,7 @@
                                     </div>
                                 </div>
                             ) : mode === 'login' ? (
-                                /* 狀態 B：已有代號登入表單 */
+                                /* 主分頁 A：已有代號登入 */
                                 <form onSubmit={handleLoginCheck} className="space-y-4 animate-fade-in">
                                     <div>
                                         <label className="block text-sm font-bold text-nature-800 mb-2">輸入您已登記的個人代號</label>
@@ -573,11 +809,11 @@
                                         disabled={processing}
                                         className="w-full bg-nature-600 hover:bg-nature-700 text-white font-bold py-4 rounded-xl transition-all shadow-md active:scale-95 disabled:opacity-50 mt-2 text-lg"
                                     >
-                                        {processing ? <i className="fa-solid fa-spinner fa-spin"></i> : '下一步：核對小組身分'}
+                                        {processing ? <i className="fa-solid fa-spinner fa-spin"></i> : '下一步'}
                                     </button>
                                 </form>
                             ) : (
-                                /* 狀態 C：首次登記新代號表單（即時防撞名） */
+                                /* 主分頁 B：首次登記新代號 */
                                 <form onSubmit={handleRegisterSubmit} className="space-y-4 animate-fade-in">
                                     <div>
                                         <label className="block text-sm font-bold text-nature-800 mb-1.5">設定您的專屬英文代號</label>
@@ -669,11 +905,10 @@
             const unsubscribeProfile = useRef(null);
             const unsubscribeNotif = useRef(null);
             const tokenCheckedForUid = useRef(null);
+            const deviceCheckForUid = useRef(null);
             const fbRef = useRef(null);
-            // 🟢 v2.1 防撞名驗證暫存鎖：當手動輸入代號尚未點選「是我本人」前，凍結背景自動同步
             const isVerifyingIdentityRef = useRef(false);
 
-            // 🟢 效能優化：以 useMemo 快取衍生結構，避免切換字體大小或顯示答案時重複拆解整年資料
             const { data, eventData, devotionData } = useMemo(() => {
                 const d = {}, e = {}, dev = {};
                 Object.entries(dataByDate).forEach(([dateStr, contents]) => {
@@ -691,6 +926,7 @@
                 if (unsubscribeProgress.current) { unsubscribeProgress.current(); unsubscribeProgress.current = null; }
                 if (unsubscribeNotif.current) { unsubscribeNotif.current(); unsubscribeNotif.current = null; }
                 tokenCheckedForUid.current = null;
+                deviceCheckForUid.current = null;
             };
 
             const goToCalendar = () => {
@@ -713,7 +949,6 @@
                 }
             };
 
-            // 🟢 統一安全外部連結過濾器 (阻擋 javascript: XSS 與 Tabnabbing 釣魚)
             const openSafeLink = (urlStr) => {
                 if (!urlStr) return;
                 const cleanUrl = String(urlStr).trim();
@@ -751,7 +986,6 @@
                 localStorage.setItem(`kcc_read_notifs_${uid}`, JSON.stringify(updated));
             };
 
-            // 🟢 雙重斷路器省流優化：複用 profileData + Diff-Before-Write (0 Write 冷啟動)
             const autoSilentTokenRefresh = async (user, fbObj, existingProfile = null) => {
                 if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
                 if (!fbObj || !fbObj.messagingModule || !fbObj.messaging || !user) return;
@@ -795,7 +1029,7 @@
                 }
             };
 
-            // 🟢 統一會友雲端工作階段啟動器（支援現有已登入會友自動續期 & 手動確認本人後啟動）
+            // 🟢 統一會友雲端工作階段啟動器（內建現有 60 位已登入會友單次無感補發信任憑證）
             const activateVerifiedSession = (user, fbObj) => {
                 if (!user || !fbObj) return;
                 cleanupUserListeners();
@@ -811,6 +1045,22 @@
                         const profile = snap.data();
                         setUserProfile(profile);
                         setPushSubscribed(!!profile.notificationsEnabled);
+
+                        // 🟢 現有已登入舊會友「單次無感補發首台裝置憑證」（終身僅寫入 1 次，此後永久 0 Write）
+                        if (deviceCheckForUid.current !== user.uid) {
+                            deviceCheckForUid.current = user.uid;
+                            const existingTrusted = Array.isArray(profile.trustedDevices) ? profile.trustedDevices : [];
+                            if (existingTrusted.length === 0) {
+                                getOrCreateDeviceHash().then((myDeviceHash) => {
+                                    dbModule.setDoc(profileRef, {
+                                        trustedDevices: [myDeviceHash],
+                                        lastDeviceBoundAt: new Date().toISOString()
+                                    }, { merge: true }).catch((err) => {
+                                        console.warn('⚠️ 首台裝置靜默綁定跳過:', err);
+                                    });
+                                });
+                            }
+                        }
 
                         // 單一打包文件監聽 (每次開啟僅耗 1 Read)
                         if (!unsubscribeNotif.current) {
@@ -845,7 +1095,7 @@
                             });
                         }
 
-                        // 個人讀經進度同步 (僅在確認本人後才合併本機進度，杜絕撞名污染)
+                        // 個人讀經進度同步
                         if (!unsubscribeProgress.current) {
                             const progressRef = dbModule.doc(db, 'artifacts', appId, 'users', user.uid, 'data', 'progress');
                             unsubscribeProgress.current = dbModule.onSnapshot(progressRef, (docSnap) => {
@@ -1003,17 +1253,21 @@
                         });
 
                         unsubscribeAuth = authModule.onAuthStateChanged(auth, (user) => {
-                            // 🟢 若正處於 AuthModal 手動登入的「二次確認小組」暫存階段，先按兵不動，防止誤寫入或誤讀取
-                            if (isVerifyingIdentityRef.current) {
-                                return;
-                            }
-
-                            cleanupUserListeners();
-                        
                             if (user) {
-                                // 現有已保持登入的 60+ 位會友日常開啟 App：isVerifyingIdentityRef 為 false，100% 無感直通！
+                                // 1. 若正處於 AuthModal 手動驗證流程中，凍結背景自動掛載監聽器
+                                if (isVerifyingIdentityRef.current) {
+                                    return;
+                                }
+                                // 2. 防 F5 重整繞過鎖：若上次在驗證中途強行重新整理網頁，立即強制登出隔離
+                                if (hasAuthPendingLock()) {
+                                    setAuthPendingLock(false);
+                                    authModule.signOut(auth).catch(() => {});
+                                    return;
+                                }
+                                // 3. 現有已登入 60+ 位會友日常開啟：兩道鎖皆為 false，100% 零感知直通！
                                 activateVerifiedSession(user, fbObj);
                             } else {
+                                cleanupUserListeners();
                                 setCurrentUser(null);
                                 setUserProfile(null);
                                 setPushSubscribed(false);
@@ -1074,7 +1328,6 @@
 
                         const { dataByDate: freshData, allDates: freshDates } = await loadAllContent();
 
-                        // 🟢 離線防清空保護：僅在成功取得有效遠端日期資料時，才更新畫面與覆寫 localStorage 快取
                         if (freshDates.length > 0) {
                             setDataByDate(freshData);
                             setAllDates(freshDates);
@@ -1660,7 +1913,7 @@
                                                 {pushSubscribed && <span className="text-[10px] bg-emerald-100 text-emerald-700 px-2 py-0.5 rounded-full font-bold">運行中</span>}
                                             </button>
 
-                                            <button onClick={() => { cleanupUserListeners(); setCompleted([]); setCurrentUser(null); setUserProfile(null); goToCalendar(); fb.authModule.signOut(fb.auth); }} className="w-full text-left px-4 py-3 text-sm text-red-600 hover:bg-red-50 font-bold"><i className="fa-solid fa-arrow-right-from-bracket mr-2"></i> 登出帳號</button>
+                                            <button onClick={() => { cleanupUserListeners(); setAuthPendingLock(false); setCompleted([]); setCurrentUser(null); setUserProfile(null); goToCalendar(); fb.authModule.signOut(fb.auth); }} className="w-full text-left px-4 py-3 text-sm text-red-600 hover:bg-red-50 font-bold"><i className="fa-solid fa-arrow-right-from-bracket mr-2"></i> 登出帳號</button>
                                         </div>
                                     </div>
                                 ) : fb ? (
@@ -1701,9 +1954,9 @@
     <script>
         if ('serviceWorker' in navigator) {
             window.addEventListener('load', () => {
-                navigator.serviceWorker.register('./sw.js?v=261201_v2.1_AntiCollision')
+                navigator.serviceWorker.register('./sw.js?v=261202_v2.2_DeviceTrust')
                     .then(registration => {
-                        console.log('✅ PWA 全能超級大腦 (SW v2.1) 啟動成功');
+                        console.log('✅ PWA 全能超級大腦 (SW v2.2) 啟動成功');
                         registration.update();
                         let refreshing;
                         navigator.serviceWorker.addEventListener('controllerchange', () => {

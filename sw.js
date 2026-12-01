@@ -1,22 +1,17 @@
 // ==========================================
 // 葵涌堂悅曆 · Service Worker (FCM & PWA)
-// 快取版本: v261201_v2.1_AntiCollision
+// 快取版本: v261202_v2.2_DeviceTrust
 // ==========================================
 
 const DEFAULT_SITE_URL = 'https://ccagkc.github.io/ChurchCalendar/';
 
 // ⭐ 1. 最優先註冊 notificationclick（必須在 firebase.messaging() 之前）
-//    攔截 Firebase SDK 的 click，改由我們開啟原始封包裡的自訂 url
 self.addEventListener('notificationclick', (event) => {
-    // 1. 關閉橫幅
     event.notification.close();
-
-    // 2. 阻止 Firebase SDK 自己的 click 處理（避免開到錯誤網址）
     event.stopImmediatePropagation();
 
     const data = event.notification.data || {};
 
-    // 3. 盡可能從各種可能位置取出自訂 url
     const rawUrl =
         data.url ||
         data.link ||
@@ -26,7 +21,6 @@ self.addEventListener('notificationclick', (event) => {
         data.FCM_MSG?.notification?.click_action ||
         '';
 
-    // 沒有任何 url → 只關閉，不開網頁
     if (!rawUrl || typeof rawUrl !== 'string' || !rawUrl.trim()) {
         console.log('[SW] ℹ️ 無有效 URL，點擊後只關閉通知');
         return;
@@ -35,13 +29,11 @@ self.addEventListener('notificationclick', (event) => {
     let targetUrl = null;
     const cleanedUrl = rawUrl.trim();
 
-    // 4. 解析 URL
     if (cleanedUrl.startsWith('?')) {
         targetUrl = DEFAULT_SITE_URL + cleanedUrl;
     } else if (cleanedUrl.startsWith('http://') || cleanedUrl.startsWith('https://')) {
         try {
             const parsedUrl = new URL(cleanedUrl);
-            // 只允許本專案網域 + 包含 ChurchCalendar，避免 404
             if (parsedUrl.hostname === 'ccagkc.github.io' &&
                 parsedUrl.pathname.includes('ChurchCalendar')) {
                 targetUrl = parsedUrl.href;
@@ -56,9 +48,6 @@ self.addEventListener('notificationclick', (event) => {
         return;
     }
 
-    console.log('[SW] 🔗 開啟目標：', targetUrl);
-
-    // 5. 有有效 URL 才開啟 / focus
     event.waitUntil(
         clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {
             for (const client of clientList) {
@@ -80,7 +69,6 @@ self.addEventListener('notificationclick', (event) => {
 importScripts('https://www.gstatic.com/firebasejs/11.6.1/firebase-app-compat.js');
 importScripts('https://www.gstatic.com/firebasejs/11.6.1/firebase-messaging-compat.js');
 
-// 🟢 徹底移除 databaseURL，避免 Service Worker 背景連線至過期的 RTDB
 firebase.initializeApp({
     apiKey: "AIzaSyAEMB-eVojfzcUMyKt9JgGK_okPRO2V73g",
     authDomain: "ccagkc-biblereading-project.firebaseapp.com",
@@ -92,7 +80,6 @@ firebase.initializeApp({
 
 const messaging = firebase.messaging();
 
-// 3. 背景推播：讓 Firebase SDK 顯示原始 notification，我們只在 click 時接手
 messaging.onBackgroundMessage((payload) => {
     console.log('[SW] 🚨 攔截到背景推播 Payload: ', payload);
 });
@@ -100,8 +87,7 @@ messaging.onBackgroundMessage((payload) => {
 // ==========================================
 // 4. PWA 離線快取
 // ==========================================
-// 🟢 更新快取名稱至 v2.1，自動清除 v2.0 舊快取並熱更新防撞名引擎
-const CACHE_NAME = 'ccagkc-pwa-cache-v261201_v2.1_AntiCollision';
+const CACHE_NAME = 'ccagkc-pwa-cache-v261202_v2.2_DeviceTrust';
 const STATIC_ASSETS = [
     './',
     './index.html',
@@ -135,7 +121,6 @@ self.addEventListener('fetch', (event) => {
     const url = new URL(req.url);
 
     if (req.method !== 'GET' || !url.protocol.startsWith('http')) return;
-    // 🟢 離線防清空升級：排除 docs.google.com (Google Sheet CSV)，交由前端 localStorage 快取機制安全接管
     if (
         url.hostname.includes('googleapis.com') ||
         url.hostname.includes('docs.google.com') ||
@@ -157,7 +142,6 @@ self.addEventListener('fetch', (event) => {
             .catch(() =>
                 caches.match(req).then((cached) => {
                     if (cached) return cached;
-                    // 僅針對頁面導航請求回退 index.html，避免污染非 HTML 資源
                     if (req.mode === 'navigate') {
                         return caches.match('./index.html');
                     }
